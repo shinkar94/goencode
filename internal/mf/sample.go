@@ -1,0 +1,130 @@
+//go:build windows && (386 || amd64)
+
+package mf
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+// IMFSample vtable slots. IMFAttributes occupies slots 3-34, IMFSample
+// methods continue from 35 (real ABI; the mingw header order is wrong).
+const (
+	sampleSlotSetSampleDuration = 38
+	sampleSlotSetSampleTime     = 36
+	sampleSlotGetBufferByIndex  = 40
+	sampleSlotConvertContiguous = 41
+	sampleSlotAddBuffer         = 42
+)
+
+// IMFMediaBuffer vtable slots (IUnknown 0-2 + IMFMediaBuffer; this header
+// matches the real ABI).
+const (
+	bufferSlotLock             = 3
+	bufferSlotUnlock           = 4
+	bufferSlotGetCurrentLength = 5
+	bufferSlotSetCurrentLength = 6
+)
+
+// HResult is a Media Foundation/COM HRESULT.
+type HResult uintptr
+
+func (h HResult) Error() string   { return fmt.Sprintf("mf: hr=0x%08x", uintptr(h)) }
+func (h HResult) HResult() uint64 { return uint64(h) }
+
+// Sample wraps an IMFSample object.
+type Sample struct {
+	p unsafe.Pointer
+}
+
+// Release releases the object.
+func (s *Sample) Release() { Release(s.p) }
+
+// NewSample creates an empty sample.
+func NewSample() (*Sample, error) {
+	p, r := CreateSample()
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	return &Sample{p: p}, nil
+}
+
+// SetSampleTime sets the PTS in 100 ns units.
+func (s *Sample) SetSampleTime(hns int64) {
+	callSlot(s.p, sampleSlotSetSampleTime, uintptr(hns))
+}
+
+// SetSampleDuration sets the duration in 100 ns units.
+func (s *Sample) SetSampleDuration(hns int64) {
+	callSlot(s.p, sampleSlotSetSampleDuration, uintptr(hns))
+}
+
+// AddBuffer attaches an IMFMediaBuffer.
+func (s *Sample) AddBuffer(b unsafe.Pointer) {
+	callSlot(s.p, sampleSlotAddBuffer, uintptr(b))
+}
+
+// lockBuffer locks a buffer: returns the data pointer and max length.
+func lockBuffer(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
+	var dst unsafe.Pointer
+	var maxLen uint32
+	r := callSlot(b, bufferSlotLock, uintptr(unsafe.Pointer(&dst)), uintptr(unsafe.Pointer(&maxLen)))
+	if r != 0 {
+		return nil, 0, HResult(r)
+	}
+	return dst, maxLen, nil
+}
+
+// unlockBuffer releases a Lock.
+func unlockBuffer(b unsafe.Pointer, dst unsafe.Pointer) {
+	callSlot(b, bufferSlotUnlock, uintptr(unsafe.Pointer(&dst)))
+}
+
+// NewNV12Sample builds a sample holding a copy of the NV12 data.
+func NewNV12Sample(data []byte, pts100ns, duration100ns int64) (*Sample, error) {
+	buf, r := CreateMemoryBuffer(uint32(len(data)))
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	defer Release(buf)
+
+	dst, _, err := lockBuffer(buf)
+	if err != nil {
+		return nil, err
+	}
+	copy(unsafe.Slice((*byte)(dst), len(data)), data)
+	callSlot(buf, bufferSlotSetCurrentLength, uintptr(len(data)))
+	unlockBuffer(buf, dst)
+
+	s, err := NewSample()
+	if err != nil {
+		return nil, err
+	}
+	s.AddBuffer(buf)
+	s.SetSampleTime(pts100ns)
+	s.SetSampleDuration(duration100ns)
+	return s, nil
+}
+
+// SampleBytes returns a copy of the encoded bytes of an IMFSample.
+func SampleBytes(s *Sample) ([]byte, error) {
+	if r := callSlot(s.p, sampleSlotConvertContiguous); r != 0 {
+		return nil, HResult(r)
+	}
+	var bufPtr unsafe.Pointer
+	r := callSlot(s.p, sampleSlotGetBufferByIndex, 0, uintptr(unsafe.Pointer(&bufPtr)))
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	defer Release(bufPtr)
+
+	dst, _, err := lockBuffer(bufPtr)
+	if err != nil {
+		return nil, err
+	}
+	var cb uint32
+	callSlot(bufPtr, bufferSlotGetCurrentLength, uintptr(unsafe.Pointer(&cb)))
+	out := append([]byte(nil), unsafe.Slice((*byte)(dst), cb)...)
+	unlockBuffer(bufPtr, dst)
+	return out, nil
+}

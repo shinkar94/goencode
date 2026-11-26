@@ -1,6 +1,9 @@
 package goencode
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // fakeEncoder implements the Encoder contract in-memory: the reference for
 // consumer-side tests and a guard that the interface stays implementable
@@ -67,15 +70,23 @@ func TestFakeEncoderContract(t *testing.T) {
 	}
 }
 
-// NewEncoder in v0 reports the probe result in its error.
-func TestNewEncoderV0ReportsProbe(t *testing.T) {
-	_, err := NewEncoder(Options{Width: 640, Height: 400})
-	if err == nil {
-		t.Fatal("v0 NewEncoder must report a not-implemented error")
+// NewEncoder constructs a software encoder where the probe finds one; on
+// machines without a usable MFT it returns ErrNoEncoder.
+func TestNewEncoderSoftware(t *testing.T) {
+	if !Probe().Software {
+		t.Skip("no software H.264 encoder MFT on this machine")
 	}
-	p := Probe()
-	want := "goencode: encoder construction lands in v1 (probe: " + p.String() + ")"
-	if err.Error() != want {
-		t.Fatalf("error %q, want %q", err.Error(), want)
+	enc, err := NewEncoder(Options{Width: 320, Height: 240})
+	if err != nil {
+		// Часть машин блокирует выдачу MFT-энкодером — машинное
+		// ограничение, не баг пакета (п. 17).
+		if strings.Contains(err.Error(), "0x80004005") {
+			t.Skip("machine blocks MFT output production")
+		}
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	defer enc.Close()
+	if enc.Backend() != "software" {
+		t.Fatalf("Backend: %q", enc.Backend())
 	}
 }

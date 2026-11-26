@@ -1,0 +1,323 @@
+//go:build windows && (386 || amd64)
+
+package goencode
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/shinkar94/goencode/internal/mf"
+)
+
+// softwareMFT is the v1 backend: the Microsoft H.264 encoder MFT
+// (CLSID activation, MFTEnumEx fallback). Async MFTs are driven by a pump
+// goroutine over IMFMediaEventGenerator; sync MFTs by ProcessOutput polling.
+const (
+	needInputTTL  = 5 * time.Second
+	haveOutputTTL = 2 * time.Second
+	drainTTL      = 2 * time.Second
+)
+
+type softwareMFT struct {
+	mu      sync.Mutex
+	t       *mf.Transform
+	eg      *mf.EventGenerator // non-nil in async mode
+	async   bool
+	fps     int64
+	backend string
+
+	closed bool
+
+	needInput  chan struct{}
+	haveOutput chan struct{}
+	drained    chan struct{}
+	errCh      chan error
+
+	pumpDone chan struct{}
+}
+
+const (
+	tick100ns = 10_000_000 // one second in 100 ns units
+)
+
+func newSoftwareMFT(opts Options) (*softwareMFT, error) {
+	mf.Startup()
+	if !mf.Started() {
+		return nil, errors.New("goencode: MFStartup failed")
+	}
+
+	t, err := newSoftwareTransform()
+	if err != nil {
+		return nil, err
+	}
+
+	// Dual-mode MFTs reject SetOutputType while locked — unlock first.
+	t.UnlockAsync()
+	fps := int64(opts.Framerate)
+	if fps <= 0 {
+		fps = 30
+	}
+	e := &softwareMFT{t: t, fps: fps, backend: "software"}
+
+	outMT, err := mf.NewMediaType()
+	if err != nil {
+		return nil, err
+	}
+	defer outMT.Release()
+	outMT.SetVideoDefaults(&mf.VideoFormatH264, opts.Width, opts.Height, int(fps))
+	// MF_MT_AVG_BITRATE is mandatory: without it SetOutputType fails with
+	// E_FAIL (the MFT has no default). Fallback ≈ 0.07 bits per pixel.
+	bitrate := opts.BitrateKbps
+	if bitrate <= 0 {
+		bitrate = opts.Width * opts.Height * int(fps) * 7 / 100_000
+		if bitrate < 1 {
+			bitrate = 1
+		}
+	}
+	outMT.SetUINT32(&mf.MTAvgBitrate, uint32(bitrate*1000))
+	outMT.SetUINT64(&mf.MTMpeg2Profile, uint64(66)<<32|1) // Baseline
+	outMT.SetUINT32(&mf.MTFixedSizeSamples, 1)
+	outMT.SetUINT32(&mf.MTAllSamplesIndependent, 1)
+	if r := t.SetOutputType(outMT); r != 0 {
+		return nil, fmt.Errorf("SetOutputType: hr=0x%08x", r)
+	}
+
+	inMT, err := mf.NewMediaType()
+	if err != nil {
+		return nil, err
+	}
+	defer inMT.Release()
+	inMT.SetVideoDefaults(&mf.VideoFormatIYUV, opts.Width, opts.Height, int(fps))
+	inMT.SetUINT32(&mf.MTFixedSizeSamples, 1)
+	inMT.SetUINT32(&mf.MTAllSamplesIndependent, 1)
+	if r := t.SetInputType(inMT); r != 0 {
+		return nil, fmt.Errorf("SetInputType: hr=0x%08x", r)
+	}
+
+	// Second unlock flips dual-mode MFTs to the async event discipline.
+	t.UnlockAsync()
+	if eg, qerr := t.QueryEventGenerator(); qerr == nil {
+		e.eg = eg
+		e.async = true
+		go e.pump()
+	}
+
+	// Streaming notifications (required for the encoder to start producing).
+	t.ProcessMessage(mf.MFTMessageNotifyBeginStreaming, 0)
+	t.ProcessMessage(mf.MFTMessageNotifyStartOfStreaming, 0)
+	return e, nil
+}
+
+// newSoftwareTransform creates the encoder MFT: CLSID first (robust on
+// hardened images), MFTEnumEx activation as fallback.
+func newSoftwareTransform() (*mf.Transform, error) {
+	if t, err := mf.CreateTransformFromCLSID(&mf.CLSIDMicrosoftH264EncoderMFT); err == nil {
+		return t, nil
+	}
+	in := mf.RegisterTypeInfo{MajorType: mf.MediaTypeVideo, Subtype: mf.VideoFormatNV12}
+	out := mf.RegisterTypeInfo{MajorType: mf.MediaTypeVideo, Subtype: mf.VideoFormatH264}
+	acts, err := mf.EnumActivations(&mf.CategoryVideoEncoder, mf.FlagSyncMFT|mf.FlagAsyncMFT|mf.FlagLocalMFT|mf.FlagSortAndFilter, &in, &out)
+	if err != nil {
+		return nil, err
+	}
+	var last error
+	for i, a := range acts {
+		t, err := mf.CreateTransformFromActivation(a) // releases a
+		if err == nil {
+			for _, rest := range acts[i+1:] {
+				mf.Release(rest)
+			}
+			return t, nil
+		}
+		last = err
+	}
+	if last == nil {
+		last = errors.New("no software H.264 encoder MFT registered")
+	}
+	return nil, last
+}
+
+// pump drives the async MFT event loop until the generator stops delivering
+// events (the MFT is released at Close).
+func (e *softwareMFT) pump() {
+	defer close(e.pumpDone)
+	for {
+		typ, _, err := e.eg.GetEvent(0) // blocking
+		if err != nil {
+			select {
+			case e.errCh <- err:
+			default:
+			}
+			return
+		}
+		switch typ {
+		case mf.METransformNeedInput:
+			select {
+			case e.needInput <- struct{}{}:
+			default:
+			}
+		case mf.METransformHaveOutput:
+			select {
+			case e.haveOutput <- struct{}{}:
+			default:
+			}
+		case mf.METransformDrainComplete:
+			select {
+			case e.drained <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// Encode implements Encoder.
+func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, errors.New("goencode: encoder closed")
+	}
+	if len(f.Data) < f.Stride*f.Height+f.Stride*(f.Height/2) {
+		return nil, errors.New("goencode: NV12 buffer too small")
+	}
+
+	sample, err := mf.NewNV12Sample(f.Data, f.PTS*tick100ns/e.fps, tick100ns/e.fps)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.t.ProcessInput(sample); err != nil {
+		sample.Release()
+		return nil, fmt.Errorf("ProcessInput: %w", err)
+	}
+	sample.Release() // the MFT holds its own reference
+
+	if e.async {
+		// Async MFT: pull the encoded output (answers per frame in
+		// low-latency mode; a timeout means the packet arrives next call).
+		select {
+		case <-e.haveOutput:
+		case <-time.After(haveOutputTTL):
+			return nil, nil
+		}
+	}
+
+	out, err := mf.NewSample()
+	if err != nil {
+		return nil, err
+	}
+	defer out.Release()
+	info, err := e.t.GetOutputStreamInfo()
+	if err != nil {
+		return nil, err
+	}
+	buf, r := mf.CreateMemoryBuffer(maxU32(info.Size, 1<<16))
+	if r != 0 {
+		return nil, mf.HResult(r)
+	}
+	out.AddBuffer(buf)
+
+	status, err := e.t.ProcessOutput(out)
+	if err != nil {
+		mf.Release(buf)
+		if isNeedMoreInput(err) {
+			return nil, nil // pipeline warm-up: try again next frame
+		}
+		return nil, fmt.Errorf("ProcessOutput: %w", err)
+	}
+	_ = status
+	data, err := mf.SampleBytes(out)
+	mf.Release(buf)
+	if err != nil {
+		return nil, err
+	}
+	return []Packet{{
+		Data:     data,
+		Keyframe: annexBHasKeyframe(data),
+		PTS:      f.PTS,
+	}}, nil
+}
+
+// Close implements Encoder: drains the MFT, stops the pump and releases
+// everything.
+func (e *softwareMFT) Close() error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closed = true
+	e.mu.Unlock()
+
+	e.t.ProcessMessage(mf.MFTMessageCommandDrain, 0)
+	if e.async {
+		select {
+		case <-e.drained:
+		case <-time.After(drainTTL):
+		}
+	}
+	e.t.ProcessMessage(mf.MFTMessageNotifyEndStreaming, 0)
+
+	e.t.Release()
+	if e.eg != nil {
+		e.eg.Release()
+		select {
+		case <-e.pumpDone:
+		case <-time.After(time.Second):
+		}
+	}
+	return nil
+}
+
+// Backend implements Encoder.
+func (e *softwareMFT) Backend() string { return e.backend }
+
+func maxU32(a, b uint32) uint32 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func isNeedMoreInput(err error) bool {
+	var h mf.HResult
+	return errors.As(err, &h) && uint64(h) == mf.MFETransformNeedMoreInput
+}
+
+// annexBNalTypes scans Annex-B data for H.264 NAL unit types: sps (7),
+// pps (8), idr (5). The byte after a start code (00 00 01) carries the
+// type; payload bytes after it never count.
+func annexBNalTypes(data []byte) (sps, pps, idr bool) {
+	zeros := 0
+	atType := false
+	for _, b := range data {
+		switch {
+		case b == 0:
+			zeros++
+		case b == 1 && zeros >= 2:
+			atType = true // type byte follows the start code
+			zeros = 0
+		default:
+			if atType {
+				switch b & 0x1F {
+				case 5:
+					idr = true
+				case 7:
+					sps = true
+				case 8:
+					pps = true
+				}
+				atType = false
+			}
+			zeros = 0
+		}
+	}
+	return sps, pps, idr
+}
+
+// annexBHasKeyframe reports whether the data contains an IDR slice.
+func annexBHasKeyframe(data []byte) bool {
+	_, _, idr := annexBNalTypes(data)
+	return idr
+}

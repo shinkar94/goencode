@@ -44,7 +44,8 @@ type Options struct {
 	Height int
 	// Framerate is the target frame rate in fps; <= 0 means 30.
 	Framerate int
-	// BitrateKbps is the target bitrate; <= 0 = MFT default.
+	// BitrateKbps is the target bitrate; <= 0 = computed default
+	// (~0.07 bpp — the MFT rejects output types without a bitrate).
 	BitrateKbps int
 	// GopSeconds is the keyframe interval in seconds; 0 = MFT default.
 	GopSeconds int
@@ -78,10 +79,21 @@ func (p ProbeResult) String() string {
 	}
 }
 
-// NewEncoder picks the best available backend for opts. In v0 the
-// construction itself is not implemented yet — the probe is real, the
-// encoder is the v1 milestone; the error names the probe result.
+// NewEncoder picks the best available backend for opts: the software
+// Microsoft H.264 encoder MFT (v1). Hardware MFTs are the v2 milestone —
+// PreferHardware is accepted but the software path is used today.
+// Width/Height must be positive and even (NV12 requirement).
 func NewEncoder(opts Options) (Encoder, error) {
+	if opts.Width <= 0 || opts.Height <= 0 || opts.Width%2 != 0 || opts.Height%2 != 0 {
+		return nil, errors.New("goencode: width/height must be positive and even")
+	}
 	p := Probe()
-	return nil, fmt.Errorf("goencode: encoder construction lands in v1 (probe: %s)", p)
+	if p.Software {
+		e, err := newSoftwareMFT(opts)
+		if err == nil {
+			return e, nil
+		}
+		return nil, fmt.Errorf("%w: %v (probe: %s)", ErrNoEncoder, err, p)
+	}
+	return nil, fmt.Errorf("%w (probe: %s)", ErrNoEncoder, p)
 }
