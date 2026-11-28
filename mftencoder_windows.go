@@ -5,6 +5,7 @@ package goencode
 import (
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -29,6 +30,8 @@ type softwareMFT struct {
 	backend string
 
 	closed bool
+
+	staged uint8 // first-encode stage markers (386 crash localization; bit0 sample, bit1 input, bit2 output, bit3 bytes)
 
 	needInput  chan struct{}
 	haveOutput chan struct{}
@@ -187,11 +190,19 @@ func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
 	if err != nil {
 		return nil, err
 	}
+	if e.staged&1 == 0 {
+		e.staged |= 1
+		log.Printf("[goencode] stage sample: ok (%d B NV12)", len(f.Data))
+	}
 	if err := e.t.ProcessInput(sample); err != nil {
 		sample.Release()
 		return nil, fmt.Errorf("ProcessInput: %w", err)
 	}
 	sample.Release() // the MFT holds its own reference
+	if e.staged&2 == 0 {
+		e.staged |= 2
+		log.Printf("[goencode] stage input: accepted")
+	}
 
 	if e.async {
 		// Async MFT: pull the encoded output (answers per frame in
@@ -227,10 +238,18 @@ func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
 		return nil, fmt.Errorf("ProcessOutput: %w", err)
 	}
 	_ = status
+	if e.staged&4 == 0 {
+		e.staged |= 4
+		log.Printf("[goencode] stage output: ok")
+	}
 	data, err := mf.SampleBytes(out)
 	mf.Release(buf)
 	if err != nil {
 		return nil, err
+	}
+	if e.staged&8 == 0 {
+		e.staged |= 8
+		log.Printf("[goencode] stage bytes: ok (%d B)", len(data))
 	}
 	return []Packet{{
 		Data:     data,
