@@ -1,6 +1,6 @@
 # goencode
 
-**Version:** v0.1.0
+**Version:** v0.1.1
 
 Raw NV12 video frames → H.264 Annex-B byte stream via Windows Media
 Foundation encoder MFTs. Pure Go syscalls — no cgo, no external binaries.
@@ -11,22 +11,31 @@ Part of the screen-stream family: [godesktopdup](https://github.com/shinkar94/go
 (frame processing, incl. `pkg/yuv` BGRA→NV12) → **goencode** (encoding) →
 delivery (WebRTC / WebCodecs).
 
-## Status (v0.1.0)
+## Status (v0.1.1)
 
 - **Validated end-to-end on healthy Windows machines (amd64)**: a full
   streaming run (screen capture → resize → NV12 → goencode → WebCodecs in
   the browser) held 30 FPS with the whole encode stage at ~1.4 ms per
   1080p frame (~4 Mbit/s output).
+- **Validated on real windows/386 hardware** (Atom Z3735F tablet,
+  Windows 10 1803 x86): the isolated encoder test (320×240) passed three
+  runs in a row (SPS/keyframe/Annex-B verified), and the full streaming
+  bench — capture → NV12 → goencode → H264 — completed all scenarios
+  with zero crashes, `encoderBackend=software`.
 - **Machines with a broken Media Foundation encoder path** are detected on
   the first encode failure and degrade honestly: the backend status reports
   it instead of silently producing a broken stream.
-- **windows/386 builds and tests are green** — the syscall layer is per-arch
-  (Win32 stdcall passes 16-byte GUIDs by value, uint64 as two dwords) — but
-  the encoder has **not yet been validated on real 386 hardware**; that run
-  is pending (weak-tablet milestone).
-- Roadmap: 386 tablet validation, hardware MFT + DXGI interop (v2),
-  openh264 fallback via purego (v3) so machines without a working MFT get
-  a codec we ship ourselves.
+- Roadmap: hardware MFT + DXGI interop (v2), openh264 fallback via purego
+  (v3) so machines without a working MFT get a codec we ship ourselves.
+
+## 32-bit note (windows/386)
+
+Some 32-bit mfplat implementations read hidden stack slots beyond their
+declared COM signatures and write through them when non-null (found on
+real hardware: an undocumented fourth slot in `IMFMediaBuffer::Lock`).
+goencode pads every vtable call with zero slots on 386, which makes those
+hidden reads harmless. amd64 needs no padding and uses the documented
+calling convention.
 
 ## API
 
