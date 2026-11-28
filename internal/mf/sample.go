@@ -65,9 +65,25 @@ func (s *Sample) AddBuffer(b unsafe.Pointer) {
 }
 
 // lockBuffer locks a buffer: returns the data pointer and max length.
+//
+// 386 quirk (п. 17 journal, real-hardware + WOW64 verified): the 32-bit
+// IMFMediaBuffer::Lock implementation pops FOUR stack slots (ret 0x10)
+// instead of the documented three — a three-slot call leaves a 4-byte
+// stack imbalance and faults. The extra slot is an optional output the
+// implementation skips when null; amd64 uses the documented three slots.
 func lockBuffer(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
 	var dst unsafe.Pointer
 	var maxLen uint32
+	if lockExtraSlot {
+		r := callSlot(b, bufferSlotLock,
+			uintptr(unsafe.Pointer(&dst)),
+			uintptr(unsafe.Pointer(&maxLen)),
+			0)
+		if r != 0 {
+			return nil, 0, HResult(r)
+		}
+		return dst, maxLen, nil
+	}
 	r := callSlot(b, bufferSlotLock, uintptr(unsafe.Pointer(&dst)), uintptr(unsafe.Pointer(&maxLen)))
 	if r != 0 {
 		return nil, 0, HResult(r)
@@ -78,6 +94,34 @@ func lockBuffer(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
 // unlockBuffer releases a Lock.
 func unlockBuffer(b unsafe.Pointer, dst unsafe.Pointer) {
 	callSlot(b, bufferSlotUnlock, uintptr(unsafe.Pointer(&dst)))
+}
+
+// LockBufferProbe and UnlockBufferProbe expose the raw buffer Lock/Unlock
+// to the staged 386 diagnostics (probe386_diag_test.go); not used by the
+// encoder itself.
+func LockBufferProbe(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
+	return lockBuffer(b)
+}
+
+// LockBufferProbe4 is the 4-slot variant: the 32-bit (windows/386) Lock
+// implementation reads a fourth stack slot (ret 0x10) and faults on the
+// standard 3-slot call; the extra slot is passed as zero.
+func LockBufferProbe4(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
+	var dst unsafe.Pointer
+	var maxLen uint32
+	r := callSlot(b, bufferSlotLock,
+		uintptr(unsafe.Pointer(&dst)),
+		uintptr(unsafe.Pointer(&maxLen)),
+		0,
+	)
+	if r != 0 {
+		return nil, 0, HResult(r)
+	}
+	return dst, maxLen, nil
+}
+
+func UnlockBufferProbe(b unsafe.Pointer, dst unsafe.Pointer) {
+	unlockBuffer(b, dst)
 }
 
 // NewNV12Sample builds a sample holding a copy of the NV12 data.
