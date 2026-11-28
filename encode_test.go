@@ -78,8 +78,8 @@ func TestNewEncoderSoftware(t *testing.T) {
 	}
 	enc, err := NewEncoder(Options{Width: 320, Height: 240})
 	if err != nil {
-		// Часть машин блокирует выдачу MFT-энкодером — машинное
-		// ограничение, не баг пакета (п. 17).
+		// Some machines block MFT output production — a machine limitation,
+		// not a package bug (see the lab journal).
 		if strings.Contains(err.Error(), "0x80004005") {
 			t.Skip("machine blocks MFT output production")
 		}

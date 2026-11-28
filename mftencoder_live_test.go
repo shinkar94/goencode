@@ -15,8 +15,8 @@ func TestSoftwareMFTEncodeLive(t *testing.T) {
 	if Probe().String() == "none" {
 		t.Skip("no H.264 encoder MFT on this machine")
 	}
-	// Live-энкод зависит от машины (п. 17 журнала), на 386 может крашить:
-	// запускать только осознанно, через переменную окружения.
+	// Live encode depends on the machine (see the lab journal) and can
+	// crash the process on 386: run it deliberately via the env var.
 	if os.Getenv("GOENCODE_LIVE") != "1" {
 		t.Skip("set GOENCODE_LIVE=1 for a live MFT encode run")
 	}
@@ -54,7 +54,7 @@ func TestSoftwareMFTEncodeLive(t *testing.T) {
 		if pk == nil {
 			invalidArgFrames++
 			if invalidArgFrames >= 10 {
-				t.Skip("MFT не выдаёт выход за 10 кадров — машинное ограничение (E_INVALIDARG); п. 17 журнала")
+				t.Skip("MFT produces no output in 10 frames — machine limitation (E_INVALIDARG); see the lab journal")
 			}
 			continue
 		}
