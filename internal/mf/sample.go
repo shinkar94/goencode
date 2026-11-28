@@ -67,23 +67,12 @@ func (s *Sample) AddBuffer(b unsafe.Pointer) {
 // lockBuffer locks a buffer: returns the data pointer and max length.
 //
 // 386 quirk (п. 17 journal, real-hardware + WOW64 verified): the 32-bit
-// IMFMediaBuffer::Lock implementation pops FOUR stack slots (ret 0x10)
-// instead of the documented three — a three-slot call leaves a 4-byte
-// stack imbalance and faults. The extra slot is an optional output the
-// implementation skips when null; amd64 uses the documented three slots.
+// IMFMediaBuffer::Lock reads an optional fourth stack slot and writes
+// [this+0x4c] through it when non-null — with the callSlotPad the hidden
+// slot is null and the write is skipped.
 func lockBuffer(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
 	var dst unsafe.Pointer
 	var maxLen uint32
-	if lockExtraSlot {
-		r := callSlot(b, bufferSlotLock,
-			uintptr(unsafe.Pointer(&dst)),
-			uintptr(unsafe.Pointer(&maxLen)),
-			0)
-		if r != 0 {
-			return nil, 0, HResult(r)
-		}
-		return dst, maxLen, nil
-	}
 	r := callSlot(b, bufferSlotLock, uintptr(unsafe.Pointer(&dst)), uintptr(unsafe.Pointer(&maxLen)))
 	if r != 0 {
 		return nil, 0, HResult(r)
@@ -151,10 +140,19 @@ func NewNV12Sample(data []byte, pts100ns, duration100ns int64) (*Sample, error) 
 }
 
 // SampleBytes returns a copy of the encoded bytes of an IMFSample.
+//
+// windows/386 quirk (п. 17 journal): the 32-bit ConvertToContiguousBuffer
+// reads hidden stack slots beyond its signature and writes through them
+// when non-null — the callSlot zero padding makes those reads harmless.
 func SampleBytes(s *Sample) ([]byte, error) {
 	if r := callSlot(s.p, sampleSlotConvertContiguous); r != 0 {
 		return nil, HResult(r)
 	}
+	return sampleBytesBuffer0(s)
+}
+
+// sampleBytesBuffer0 copies the first buffer of the sample.
+func sampleBytesBuffer0(s *Sample) ([]byte, error) {
 	var bufPtr unsafe.Pointer
 	r := callSlot(s.p, sampleSlotGetBufferByIndex, 0, uintptr(unsafe.Pointer(&bufPtr)))
 	if r != 0 {

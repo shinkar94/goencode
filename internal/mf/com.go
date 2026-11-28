@@ -4,7 +4,6 @@ package mf
 
 import (
 	"sync"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -85,17 +84,21 @@ func vtableEntry(p unsafe.Pointer, slot int) uintptr {
 	return *(*uintptr)(unsafe.Pointer(uintptr(vtbl) + uintptr(slot)*unsafe.Sizeof(uintptr(0))))
 }
 
-// callSlot dispatches a COM vtable call: slot 0-2 are IUnknown
-// (QueryInterface/AddRef/Release), the rest are interface methods in
-// declaration order.
-func callSlot(p unsafe.Pointer, slot int, args ...uintptr) uintptr {
-	all := append([]uintptr{uintptr(p)}, args...)
-	r, _, _ := syscall.SyscallN(vtableEntry(p, slot), all...)
-	return r
-}
+// CreateMemoryBuffer returns a new IMFMediaBuffer of cb bytes.
 
 // Release calls IUnknown::Release.
 func Release(p unsafe.Pointer) { callSlot(p, 2) }
+
+// QueryInterface calls IUnknown::QueryInterface and returns the requested
+// interface pointer (nil on failure) plus the HRESULT.
+func QueryInterface(p unsafe.Pointer, iid *windows.GUID) (unsafe.Pointer, uintptr) {
+	var out unsafe.Pointer
+	r := callSlot(p, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out)))
+	if r != 0 {
+		return nil, r
+	}
+	return out, 0
+}
 
 // ActivateObject calls IMFActivate::ActivateObject (slot 33 — after the
 // 30 IMFAttributes methods): creates the MFT object for the given IID.
