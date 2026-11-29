@@ -16,6 +16,7 @@ const (
 	transformSlotGetOutputStreamInfo = 7
 	transformSlotSetInputType        = 15
 	transformSlotSetOutputType       = 16
+	transformSlotGetInputCurrentType = 17
 	transformSlotProcessMessage      = 23
 	transformSlotProcessInput        = 24
 	transformSlotProcessOutput       = 25
@@ -50,6 +51,17 @@ func (t *Transform) SetInputType(mt *MediaType) uintptr {
 // SetOutputType sets the output media type on stream 0.
 func (t *Transform) SetOutputType(mt *MediaType) uintptr {
 	return callSlot(t.p, transformSlotSetOutputType, 0, uintptr(mt.p), 0)
+}
+
+// GetInputCurrentType returns the media type currently set on the given
+// input stream (the committed type, not the enumeration).
+func (t *Transform) GetInputCurrentType(stream uint32) (*MediaType, error) {
+	var p unsafe.Pointer
+	r := callSlot(t.p, transformSlotGetInputCurrentType, uintptr(stream), uintptr(unsafe.Pointer(&p)))
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	return &MediaType{p: p}, nil
 }
 
 // GetOutputStreamInfo returns the output stream info for stream 0.

@@ -1,0 +1,49 @@
+//go:build windows && (386 || amd64)
+
+package goencode
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/shinkar94/goencode/internal/mf"
+)
+
+// Regression guard for the Frame contract: the MFT input media type must
+// declare NV12 (packed, interleaved UV) — the exact layout every caller
+// feeds via Frame.Data. Declaring IYUV (planar I420) instead made the MFT
+// read the NV12 buffer as separate planes: luma survived, chroma scrambled
+// (monochrome/green artifacts; the v0.1.1 chroma corruption, fixed in
+// v0.1.2). This test fails on the pre-fix code and passes post-fix.
+func TestSoftwareMFTInputSubtypeNV12(t *testing.T) {
+	if !Probe().Software {
+		t.Skip("no software H.264 encoder MFT on this machine")
+	}
+	enc, err := NewEncoder(Options{Width: 320, Height: 240})
+	if err != nil {
+		// Some machines block MFT output production — a machine limitation,
+		// not a package bug (see the lab journal).
+		if strings.Contains(err.Error(), "0x80004005") {
+			t.Skip("machine blocks MFT output production")
+		}
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	defer enc.Close()
+
+	e, ok := enc.(*softwareMFT)
+	if !ok {
+		t.Fatalf("backend %q is not the software MFT", enc.Backend())
+	}
+	inMT, err := e.t.GetInputCurrentType(0)
+	if err != nil {
+		t.Fatalf("GetInputCurrentType: %v", err)
+	}
+	defer inMT.Release()
+	sub, err := inMT.GetGUID(&mf.MTSubtype)
+	if err != nil {
+		t.Fatalf("GetGUID(MF_MT_SUBTYPE): %v", err)
+	}
+	if sub != mf.VideoFormatNV12 {
+		t.Fatalf("declared MFT input subtype %s, want NV12 (Frame contract feeds packed NV12)", &sub)
+	}
+}

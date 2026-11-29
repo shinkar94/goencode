@@ -10,6 +10,7 @@ import (
 
 // IMFMediaType vtable slots (IUnknown 0-2 + IMFAttributes).
 const (
+	slotMediaTypeGetGUID   = 10
 	slotMediaTypeSetUINT32 = 21
 	slotMediaTypeSetUINT64 = 22
 	slotMediaTypeSetGUID   = 24
@@ -20,6 +21,16 @@ type MediaType struct{ p unsafe.Pointer }
 
 // Release releases the object.
 func (m *MediaType) Release() { Release(m.p) }
+
+// GetGUID reads a GUID attribute.
+func (m *MediaType) GetGUID(key *windows.GUID) (windows.GUID, error) {
+	var value windows.GUID
+	r := callSlot(m.p, slotMediaTypeGetGUID, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&value)))
+	if r != 0 {
+		return windows.GUID{}, HResult(r)
+	}
+	return value, nil
+}
 
 // SetGUID sets a GUID attribute.
 func (m *MediaType) SetGUID(key *windows.GUID, value *windows.GUID) uintptr {

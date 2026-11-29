@@ -92,7 +92,7 @@ func newSoftwareMFT(opts Options) (*softwareMFT, error) {
 		return nil, err
 	}
 	defer inMT.Release()
-	inMT.SetVideoDefaults(&mf.VideoFormatIYUV, opts.Width, opts.Height, int(fps))
+	inMT.SetVideoDefaults(&mf.VideoFormatNV12, opts.Width, opts.Height, int(fps))
 	inMT.SetUINT32(&mf.MTFixedSizeSamples, 1)
 	inMT.SetUINT32(&mf.MTAllSamplesIndependent, 1)
 	if r := t.SetInputType(inMT); r != 0 {

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.2 - 2026-11-29
+
+### Fixed
+
+- Software encoder MFT input media type declared as NV12 (was IYUV). The
+  `Frame` contract hands the encoder a packed NV12 buffer; the MFT read it
+  as planar IYUV — luma survived, chroma scrambled (monochrome/green
+  artifacts). Regression test `TestSoftwareMFTInputSubtypeNV12` asserts the
+  declared input subtype.
+
 ## v0.1.1 - 2026-11-28
 
 Validated on real windows/386 hardware (Atom Z3735F, Windows 10 1803 x86):
