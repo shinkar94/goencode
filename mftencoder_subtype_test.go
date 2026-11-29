@@ -19,7 +19,7 @@ func TestSoftwareMFTInputSubtypeNV12(t *testing.T) {
 	if !bootProbe.Software {
 		t.Skip("no software H.264 encoder MFT on this machine")
 	}
-	enc, err := NewEncoder(Options{Width: 320, Height: 240, PreferBackend: PreferMFT})
+	enc, err := NewEncoder(Options{Width: 320, Height: 240})
 	if err != nil {
 		// Some machines block MFT output production — a machine limitation,
 		// not a package bug (see the lab journal).

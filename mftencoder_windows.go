@@ -45,9 +45,7 @@ const (
 	tick100ns = 10_000_000 // one second in 100 ns units
 )
 
-// newSoftwareMFT constructs the software MFT backend; returns the Encoder
-// interface so the constructor seam (encode.go) stays swappable.
-func newSoftwareMFT(opts Options) (Encoder, error) {
+func newSoftwareMFT(opts Options) (*softwareMFT, error) {
 	mf.Startup()
 	if !mf.Started() {
 		return nil, errors.New("goencode: MFStartup failed")

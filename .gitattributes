@@ -4,4 +4,3 @@
 *.mod text eol=lf
 *.sum text eol=lf
 *.yml text eol=lf
-*.dll binary

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.3.0 - 2026-11-29
+
+### Removed
+
+- **openh264 fallback backend**: `NewEncoder` returns to the v0.1.2
+  MFT-only semantics (`Probe()` → software MFT → `ErrNoEncoder`); the
+  auto/trial construction policy introduced in v0.2.0 is gone with it.
+- `Options.PreferBackend` and the `PreferAuto` / `PreferMFT` /
+  `PreferOpenH264` constants (introduced in v0.2.0). `PreferHardware`
+  stays reserved for v2.
+- The bundled Cisco openh264 binaries (win32 and win64 DLLs) and their
+  license/provenance files; the `internal/openh264` package is deleted
+  entirely.
+
+Removed by owner decision after a licensing review: the Cisco binary
+patent grant conditions are incompatible with the embedded distribution
+model. If your setup needs the fallback backend, pin v0.2.0.
+
 ## v0.2.0 - 2026-11-29
 
 ### Added
