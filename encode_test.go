@@ -71,12 +71,14 @@ func TestFakeEncoderContract(t *testing.T) {
 }
 
 // NewEncoder constructs a software encoder where the probe finds one; on
-// machines without a usable MFT it returns ErrNoEncoder.
+// machines without a usable MFT it returns ErrNoEncoder. Forced to the
+// MFT backend so the test exercises that path specifically (the auto
+// policy could hand out openh264).
 func TestNewEncoderSoftware(t *testing.T) {
 	if !Probe().Software {
 		t.Skip("no software H.264 encoder MFT on this machine")
 	}
-	enc, err := NewEncoder(Options{Width: 320, Height: 240})
+	enc, err := NewEncoder(Options{Width: 320, Height: 240, PreferBackend: PreferMFT})
 	if err != nil {
 		// Some machines block MFT output production — a machine limitation,
 		// not a package bug (see the lab journal).

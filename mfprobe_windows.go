@@ -58,8 +58,17 @@ var (
 
 func ensureCOM() {
 	comInitOnce.Do(func() {
-		hr, _, _ := procCoInit.Call(0, 0)       // COINIT_MULTITHREADED
-		comInitOK = hr == 0 || hr == 0x80010106 // RPC_E_CHANGED_MODE
+		hr, _, _ := procCoInit.Call(0, 0) // COINIT_MULTITHREADED
+		// Success codes only: S_OK, S_FALSE (0x1 — "already initialized on
+		// this thread", a success HRESULT that a != 0 check wrongly
+		// rejects) and RPC_E_CHANGED_MODE (COM is initialized, just in the
+		// other apartment model — good enough for probing).
+		const (
+			sOK             = 0x00000000
+			sFalse          = 0x00000001
+			rpcEChangedMode = 0x80010106
+		)
+		comInitOK = hr == sOK || hr == sFalse || hr == rpcEChangedMode
 	})
 }
 

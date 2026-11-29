@@ -16,10 +16,10 @@ import (
 // (monochrome/green artifacts; the v0.1.1 chroma corruption, fixed in
 // v0.1.2). This test fails on the pre-fix code and passes post-fix.
 func TestSoftwareMFTInputSubtypeNV12(t *testing.T) {
-	if !Probe().Software {
+	if !bootProbe.Software {
 		t.Skip("no software H.264 encoder MFT on this machine")
 	}
-	enc, err := NewEncoder(Options{Width: 320, Height: 240})
+	enc, err := NewEncoder(Options{Width: 320, Height: 240, PreferBackend: PreferMFT})
 	if err != nil {
 		// Some machines block MFT output production — a machine limitation,
 		// not a package bug (see the lab journal).

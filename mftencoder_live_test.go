@@ -12,7 +12,7 @@ import (
 // Live encode through the real software MFT: skipped when the probe finds
 // no encoder (headless runners).
 func TestSoftwareMFTEncodeLive(t *testing.T) {
-	if Probe().String() == "none" {
+	if bootProbe.String() == "none" {
 		t.Skip("no H.264 encoder MFT on this machine")
 	}
 	// Live encode depends on the machine (see the lab journal) and can
@@ -23,6 +23,7 @@ func TestSoftwareMFTEncodeLive(t *testing.T) {
 	enc, err := NewEncoder(Options{
 		Width: 320, Height: 240, Framerate: 15,
 		BitrateKbps: 500, LowLatency: true,
+		PreferBackend: PreferMFT, // live gate stays MFT-only
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "0x80004005") || strings.Contains(err.Error(), "0xC00D36C8") {

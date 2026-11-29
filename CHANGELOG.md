@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.2.0 - 2026-11-29
+
+### Added
+
+- **openh264 fallback backend**: `NewEncoder` (auto policy, the default)
+  now falls back to a bundled Cisco openh264 2.4.0 DLL when Media
+  Foundation is absent or the software encoder MFT is unusable;
+  `Backend()` reports `"openh264"` for it. The DLLs are embedded per
+  architecture, extracted to `%LOCALAPPDATA%\goencode\openh264\` (with a
+  pinned-SHA256 file name and hash verification of the written file) and
+  loaded by absolute path only. See
+  `internal/openh264/assets/PROVENANCE.md` and
+  `internal/openh264/assets/LICENSE.openh264-binary.txt`.
+- `Options.PreferBackend` (`"auto"` / `"mft"` / `"openh264"`, "" = auto;
+  unknown values fail the constructor). `PreferHardware` stays reserved
+  for v2, no effect today.
+- Auto-policy construction: the software MFT is trial-encoded with up to
+  5 synthetic gray frames (2s budget); a failure closes the MFT, logs
+  `[goencode] MFT unusable (<err>) — falling back to openh264` and builds
+  the openh264 encoder instead. The trial failure is cached per process,
+  so later constructors skip the MFT entirely.
+- NV12→I420 conversion kernel for the openh264 path: scalar, zero-alloc
+  (persistent planes sized at construction; Y aliases `Frame.Data` when
+  `Stride == Width`, UV always split into w/2 × h/2 planes). Steady-state
+  encoding allocates only the returned `Packet.Data`.
+- windows/386 support for the openh264 backend: per-arch struct layouts
+  with over-allocated tail padding, `uiTimeStamp` pinned to 0 on 386, and
+  a pinned per-arch layout table checked by
+  `TestOpenH264StructLayout`. Tests execute the win32 DLL under WOW64.
+
+### Fixed
+
+- Machines that accept encoder input but never produce output
+  (E_INVALIDARG, the known broken-MFT case) now get a working stream via
+  the fallback instead of a silent no-output encoder.
+
 ## v0.1.2 - 2026-11-29
 
 ### Fixed
