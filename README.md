@@ -1,6 +1,6 @@
 # goencode
 
-**Version:** v0.3.0
+**Version:** v0.3.1
 
 Raw NV12 video frames → H.264 Annex-B byte stream via Windows Media
 Foundation encoder MFTs. Pure Go syscalls — no cgo, no external binaries.
@@ -11,7 +11,7 @@ Part of the screen-stream family: [godesktopdup](https://github.com/shinkar94/go
 (frame processing, incl. `pkg/yuv` BGRA→NV12) → **goencode** (encoding) →
 delivery (WebRTC / WebCodecs).
 
-## Status (v0.3.0)
+## Status (v0.3.1)
 
 - **Validated end-to-end on healthy Windows machines (amd64)**: a full
   streaming run (screen capture → resize → NV12 → goencode → WebCodecs in
@@ -57,6 +57,10 @@ internal default and rejects output types without MF_MT_AVG_BITRATE.
 
 - The MFT is driven in dual mode: an async event pump when the MFT exposes
   IMFMediaEventGenerator, sync `ProcessOutput` polling otherwise.
+- `Options.LowLatency` wires `CODECAPI_AVLowLatencyMode` on the software
+  encoder MFT (ICodecAPI): the MFT pipeline queue is bypassed and frames
+  are emitted as soon as they are encoded. MFTs without ICodecAPI keep the
+  default buffered behavior.
 - One machine quirk documented in the lab journal: some Windows installs
   accept the encoder (media types set, `ProcessInput` OK) but never produce
   output (`E_INVALIDARG`). goencode detects this within the first frames

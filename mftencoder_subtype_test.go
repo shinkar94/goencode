@@ -47,3 +47,41 @@ func TestSoftwareMFTInputSubtypeNV12(t *testing.T) {
 		t.Fatalf("declared MFT input subtype %s, want NV12 (Frame contract feeds packed NV12)", &sub)
 	}
 }
+
+// Options.LowLatency must reach the MFT: the encoder's ICodecAPI view
+// reports CODECAPI_AVLowLatencyMode = VT_BOOL TRUE after construction.
+func TestSoftwareMFTLowLatencyMode(t *testing.T) {
+	if !bootProbe.Software {
+		t.Skip("no software H.264 encoder MFT on this machine")
+	}
+	enc, err := NewEncoder(Options{Width: 320, Height: 240, LowLatency: true})
+	if err != nil {
+		// Some machines block MFT output production — a machine limitation,
+		// not a package bug (see the lab journal).
+		if strings.Contains(err.Error(), "0x80004005") {
+			t.Skip("machine blocks MFT output production")
+		}
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	defer enc.Close()
+
+	e, ok := enc.(*softwareMFT)
+	if !ok {
+		t.Fatalf("backend %q is not the software MFT", enc.Backend())
+	}
+	capi, qhr := e.t.CodecAPI()
+	if qhr != 0 {
+		t.Fatalf("QueryInterface(ICodecAPI): hr=0x%08x", qhr)
+	}
+	defer capi.Release()
+	if sup := capi.IsSupported(&mf.CODECAPIAVLowLatencyMode); sup != 0 {
+		t.Fatalf("IsSupported(CODECAPI_AVLowLatencyMode): hr=0x%08x, want S_OK", sup)
+	}
+	vt, val, ghr := capi.GetLowLatencyMode()
+	if ghr != 0 {
+		t.Fatalf("GetValue(CODECAPI_AVLowLatencyMode): hr=0x%08x", ghr)
+	}
+	if vt != mf.VTBool || val != mf.VariantTrue {
+		t.Fatalf("AVLowLatencyMode readback vt=%d val=0x%04x, want VT_BOOL TRUE", vt, val)
+	}
+}

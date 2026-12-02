@@ -49,7 +49,10 @@ type Options struct {
 	BitrateKbps int
 	// GopSeconds is the keyframe interval in seconds; 0 = MFT default.
 	GopSeconds int
-	// LowLatency disables B-frames and minimizes internal buffering.
+	// LowLatency wires CODECAPI_AVLowLatencyMode on the software encoder
+	// MFT: frames are emitted as soon as they are encoded, with no MFT
+	// pipeline queue. Ignored (buffered pipeline) if the MFT has no
+	// ICodecAPI.
 	LowLatency bool
 	// PreferHardware tries hardware MFTs first, falls back to software.
 	PreferHardware bool

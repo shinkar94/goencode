@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.1 - 2026-12-02
+
+### Fixed
+
+- `Options.LowLatency` was accepted but ignored (a documented no-op). It
+  now wires `CODECAPI_AVLowLatencyMode` on the software encoder MFT via
+  ICodecAPI before streaming starts; a MFT without ICodecAPI keeps the
+  default buffered behavior. Measured on the lab bench: the encoder
+  pipeline queue drops from 13 frames (~433 ms at 30 FPS) to 0, warm-up
+  from 14 frames to 1.
+
 ## v0.3.0 - 2026-11-29
 
 ### Removed

@@ -99,6 +99,22 @@ func newSoftwareMFT(opts Options) (*softwareMFT, error) {
 		return nil, fmt.Errorf("SetInputType: hr=0x%08x", r)
 	}
 
+	// LowLatency: CODECAPI_AVLowLatencyMode on the encoder MFT. A hardware
+	// MFT may not expose ICodecAPI — on failure keep the default buffered
+	// pipeline.
+	if opts.LowLatency {
+		if capi, qhr := t.CodecAPI(); qhr == 0 {
+			sup := capi.IsSupported(&mf.CODECAPIAVLowLatencyMode)
+			hr := capi.SetLowLatencyMode(true)
+			vt, val, ghr := capi.GetLowLatencyMode()
+			log.Printf("[goencode] AVLowLatencyMode: IsSupported hr=0x%08x, SetValue hr=0x%08x, GetValue hr=0x%08x vt=%d val=0x%04x",
+				sup, hr, ghr, vt, val)
+			capi.Release()
+		} else {
+			log.Printf("[goencode] AVLowLatencyMode: ICodecAPI unavailable (hr=0x%08x) — buffered pipeline stays", qhr)
+		}
+	}
+
 	// Second unlock flips dual-mode MFTs to the async event discipline.
 	t.UnlockAsync()
 	if eg, qerr := t.QueryEventGenerator(); qerr == nil {
