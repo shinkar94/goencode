@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/shinkar94/goencode/internal/mf"
 )
 
 var (
@@ -22,10 +24,9 @@ var (
 
 // GUIDs from mfobjects.h.
 var (
-	guidCategoryVideoEncoder = guidFromParts(0xF79EAC7D, 0xE545, 0x438D, [8]byte{0xB8, 0xB3, 0x72, 0x8F, 0x03, 0x38, 0x82, 0x1B})
-	guidMediaTypeVideo       = guidFromParts(0x73646976, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71})
-	guidVideoFormatNV12      = guidFromParts(0x3231564E, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}) // 'NV12'
-	guidVideoFormatH264      = guidFromParts(0x34363248, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}) // 'H264'
+	guidMediaTypeVideo  = guidFromParts(0x73646976, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71})
+	guidVideoFormatNV12 = guidFromParts(0x3231564E, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}) // 'NV12'
+	guidVideoFormatH264 = guidFromParts(0x34363248, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}) // 'H264'
 )
 
 // Known CLSID of the Microsoft H.264 Encoder MFT.
@@ -91,7 +92,9 @@ func countEncoders(flags uint32) (int, error) {
 	out := mftRegisterTypeInfo{guidMajorType: guidMediaTypeVideo, guidSubtype: guidVideoFormatH264}
 	var activates unsafe.Pointer
 	var count uint32
-	r := callMFTEnumEx(&guidCategoryVideoEncoder, flags, &in, &out, &activates, &count)
+	// mf.CategoryVideoEncoder: the SDK MF_CATEGORY_VIDEO_ENCODER value,
+	// shared with the encoder path (single source of truth).
+	r := callMFTEnumEx(&mf.CategoryVideoEncoder, flags, &in, &out, &activates, &count)
 	if r != 0 {
 		return 0, fmt.Errorf("MFTEnumEx: hr=0x%08x", r)
 	}

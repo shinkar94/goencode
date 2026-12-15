@@ -15,10 +15,11 @@ const (
 	eventGenSlotQueueEvent = 6
 )
 
-// IMFMediaEvent vtable slots.
+// IMFMediaEvent vtable slots (IUnknown 0-2, IMFAttributes 3-32, declaration
+// order from mfobjects.h: GetType, GetExtendedType, GetStatus, GetValue).
 const (
-	eventSlotGetType   = 3
-	eventSlotGetStatus = 5
+	eventSlotGetType   = 33 // mfobjects.h IMFMediaEvent::GetType
+	eventSlotGetStatus = 35 // mfobjects.h IMFMediaEvent::GetStatus
 )
 
 // EventGenerator wraps an IMFMediaEventGenerator.

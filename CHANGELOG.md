@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.3.3 - 2026-12-16
+
+### Fixed
+
+- **probe category GUID**: `MFTEnumEx` was called with a mistyped
+  `MF_CATEGORY_VIDEO_ENCODER` value (`{F79EAC7D-E545-438D-B8B3-728F0338821B}`
+  instead of the SDK literal `{F79EAC7D-E545-4387-BDEE-D647D7BDE42A}`). The
+  wrong GUID matches no registered category, so every enumeration silently
+  came back empty: `Probe()` never reported hardware encoders — probe
+  results were uninformative on all machines, and hardware answers were
+  always false. The probe now references `mf.CategoryVideoEncoder`, the
+  correct constant already used by the encoder path (single source of
+  truth). With the fix, machines with registered hardware encoder MFTs
+  report `Hardware=true` and `NewEncoder` stays on the software path (v1
+  semantics unchanged).
+
+- **`IMFMediaEvent::GetType` slot**: the event wrapper called vtable slot 3
+  — which on `IMFMediaEvent` is `IMFAttributes::GetItem` (the interface
+  derives `IMFAttributes`, whose 30 methods occupy slots 3-32), not
+  `IMFMediaEvent::GetType` (slot 33). The misrouted call passed a 4-byte
+  value as the 12-byte GUID key (stack overread), its HRESULT was
+  discarded, and the event type stayed 0 — the async event pump's
+  `switch typ` never dispatched, so the async path was dead code masked by
+  the sync fallback. The slot constant is now 33.
+
+- **`IMFMediaEvent::GetStatus` slot**: the same discarded-HRESULT pattern
+  called slot 5 (`IMFAttributes::CompareItem`) instead of
+  `IMFMediaEvent::GetStatus` (slot 35). The SDK block is GetType=33,
+  GetExtendedType=34, GetStatus=35, GetValue=36. Both slot values are now
+  pinned by `TestEventSlotConstantsPinned`, and the probe GUID by
+  `TestCategoryVideoEncoderPinned`.
+
 ## v0.3.2 - 2026-12-15
 
 ### Fixed
