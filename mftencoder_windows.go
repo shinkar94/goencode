@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shinkar94/goencode/internal/mf"
@@ -19,7 +20,15 @@ const (
 	needInputTTL  = 5 * time.Second
 	haveOutputTTL = 2 * time.Second
 	drainTTL      = 2 * time.Second
+	// pumpJoinTTL bounds the wait for the pump to leave its blocking
+	// GetEvent after the Close sentinel (stopping + synthetic MEError).
+	pumpJoinTTL = 2 * time.Second
 )
+
+// h264ProfileBaseline is eAVEncH264VProfile_Base (um/codecapi.h): the
+// MF_MT_MPEG2_PROFILE value for the output type. The attribute is a plain
+// VT_UI4 enum — the MFT reads it with IMFAttributes::GetUINT32.
+const h264ProfileBaseline = 66
 
 type softwareMFT struct {
 	mu      sync.Mutex
@@ -39,6 +48,9 @@ type softwareMFT struct {
 	errCh      chan error
 
 	pumpDone chan struct{}
+	// stopping is set by Close: the pump then exits at its next GetEvent
+	// return without touching the channels.
+	stopping atomic.Bool
 }
 
 const (
@@ -80,7 +92,7 @@ func newSoftwareMFT(opts Options) (*softwareMFT, error) {
 		}
 	}
 	outMT.SetUINT32(&mf.MTAvgBitrate, uint32(bitrate*1000))
-	outMT.SetUINT64(&mf.MTMpeg2Profile, uint64(66)<<32|1) // Baseline
+	outMT.SetUINT32(&mf.MTMpeg2Profile, h264ProfileBaseline)
 	outMT.SetUINT32(&mf.MTFixedSizeSamples, 1)
 	outMT.SetUINT32(&mf.MTAllSamplesIndependent, 1)
 	if r := t.SetOutputType(outMT); r != 0 {
@@ -120,6 +132,13 @@ func newSoftwareMFT(opts Options) (*softwareMFT, error) {
 	if eg, qerr := t.QueryEventGenerator(); qerr == nil {
 		e.eg = eg
 		e.async = true
+		// The pump channels exist only in async mode; sync machines keep
+		// them nil (unchanged behavior).
+		e.needInput = make(chan struct{}, 1)
+		e.haveOutput = make(chan struct{}, 1)
+		e.drained = make(chan struct{}, 1)
+		e.errCh = make(chan error, 1)
+		e.pumpDone = make(chan struct{})
 		go e.pump()
 	}
 
@@ -158,12 +177,17 @@ func newSoftwareTransform() (*mf.Transform, error) {
 	return nil, last
 }
 
-// pump drives the async MFT event loop until the generator stops delivering
-// events (the MFT is released at Close).
+// pump drives the async MFT event loop until the generator stops
+// delivering events, or until Close sets stopping (then it exits without
+// touching the channels; the MFT is released only after this goroutine
+// has joined).
 func (e *softwareMFT) pump() {
 	defer close(e.pumpDone)
 	for {
 		typ, _, err := e.eg.GetEvent(0) // blocking
+		if e.stopping.Load() {
+			return
+		}
 		if err != nil {
 			select {
 			case e.errCh <- err:
@@ -275,7 +299,10 @@ func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
 }
 
 // Close implements Encoder: drains the MFT, stops the pump and releases
-// everything.
+// everything. Both COM references are released strictly after the pump
+// goroutine has exited: they are two AddRefs of one object, and releasing
+// under a live pump parked in IMFMediaEventGenerator::GetEvent is a
+// use-after-free.
 func (e *softwareMFT) Close() error {
 	e.mu.Lock()
 	if e.closed {
@@ -294,14 +321,28 @@ func (e *softwareMFT) Close() error {
 	}
 	e.t.ProcessMessage(mf.MFTMessageNotifyEndStreaming, 0)
 
-	e.t.Release()
-	if e.eg != nil {
-		e.eg.Release()
+	if e.async {
+		// Sentinel-stop the pump: a synthetic MEError wakes its blocking
+		// GetEvent and the stopping flag makes it return immediately.
+		e.stopping.Store(true)
+		qhr := e.eg.QueueEvent(mf.MEError, &mf.GUIDNull, 0)
+		pumpExited := false
 		select {
 		case <-e.pumpDone:
-		case <-time.After(time.Second):
+			pumpExited = true
+		case <-time.After(pumpJoinTTL):
+		}
+		if qhr != 0 || !pumpExited {
+			// Leak-not-crash: never release under a live pump.
+			log.Printf("[goencode] Close: event pump did not exit (QueueEvent hr=0x%08x) - leaking MFT references instead of releasing under a live pump", qhr)
+			return nil
 		}
 	}
+
+	if e.eg != nil {
+		e.eg.Release()
+	}
+	e.t.Release()
 	return nil
 }
 

@@ -21,6 +21,9 @@ var (
 	IIDIMFTransform           = guid(0xBF94C121, 0x5B05, 0x4E6F, [8]byte{0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D})
 	IIDIMFMediaEventGenerator = guid(0x2CD0BD52, 0xBCD5, 0x4B89, [8]byte{0xB6, 0x2C, 0xEA, 0xDC, 0x0C, 0x03, 0x1E, 0x7D})
 	IIDIMFMediaBuffer         = guid(0x045FA593, 0x8799, 0x42B8, [8]byte{0xBC, 0x8D, 0x89, 0x68, 0xC6, 0x45, 0x35, 0x07})
+
+	// GUID_NULL (extended-type GUID of ordinary events, mfobjects.h).
+	GUIDNull = guid(0, 0, 0, [8]byte{})
 )
 
 // CLSID of the Microsoft H.264 Encoder MFT ("H264 Encoder MFT").
@@ -55,7 +58,10 @@ var TransformAsyncUnlock = guid(0xE5666D6B, 0x3422, 0x4EB6, [8]byte{0xA4, 0x21, 
 
 // MF attribute / event constants.
 const (
-	InterlaceProgressive     = 2 // MFVideoInterlace_Progressive
+	InterlaceProgressive = 2 // MFVideoInterlace_Progressive
+
+	MEError = 1 // MediaEventType MEError (mfobjects.h)
+
 	METransformNeedInput     = 601
 	METransformHaveOutput    = 602
 	METransformDrainComplete = 603

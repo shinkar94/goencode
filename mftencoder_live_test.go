@@ -43,6 +43,7 @@ func TestSoftwareMFTEncodeLive(t *testing.T) {
 	}
 
 	var gotKeyframe, gotSPS bool
+	var spsPacket []byte
 	packets := 0
 	invalidArgFrames := 0
 	for n := 0; n < 10; n++ {
@@ -68,6 +69,9 @@ func TestSoftwareMFTEncodeLive(t *testing.T) {
 			}
 			if sps, _, _ := annexBNalTypes(p.Data); sps {
 				gotSPS = true
+				if spsPacket == nil {
+					spsPacket = p.Data
+				}
 			}
 		}
 		if gotSPS {
@@ -83,5 +87,32 @@ func TestSoftwareMFTEncodeLive(t *testing.T) {
 	if !gotSPS {
 		t.Fatal("no SPS NAL produced — encoder did not start streaming")
 	}
-	t.Logf("packets=%d, keyframe=%v, sps=%v", packets, gotKeyframe, gotSPS)
+	// v0.3.2: the SPS profile_idc must be Baseline. The v0.3.1 packed-UI64
+	// MF_MT_MPEG2_PROFILE was silently dropped by the MFT, which then ran
+	// with its default profile (77/Main on this bench) instead.
+	idc, ok := spsProfileIDC(spsPacket)
+	if !ok {
+		t.Fatal("SPS seen by the NAL-type scan but no SPS frame in the packet")
+	}
+	if idc != h264ProfileBaseline {
+		t.Fatalf("SPS profile_idc=%d (0x%02x), want %d (Baseline)", idc, idc, h264ProfileBaseline)
+	}
+	t.Logf("packets=%d, keyframe=%v, sps=%v, profile_idc=%d", packets, gotKeyframe, gotSPS, idc)
+}
+
+// spsProfileIDC returns the profile_idc byte of the first SPS NAL
+// (nal_unit_type 7) in Annex-B data; ok=false when none is present. A
+// 00 00 00 01 start code matches at its trailing 00 00 01.
+func spsProfileIDC(data []byte) (byte, bool) {
+	for i := 0; i+3 < len(data); i++ {
+		if data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 {
+			if hdr := data[i+3]; hdr&0x1F == 7 {
+				if i+4 < len(data) {
+					return data[i+4], true
+				}
+				return 0, false
+			}
+		}
+	}
+	return 0, false
 }

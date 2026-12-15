@@ -12,14 +12,15 @@ import (
 // IMFTransform vtable slots (IUnknown 0-2, methods in declaration order
 // from mftransform.h).
 const (
-	transformSlotGetAttributes       = 8
-	transformSlotGetOutputStreamInfo = 7
-	transformSlotSetInputType        = 15
-	transformSlotSetOutputType       = 16
-	transformSlotGetInputCurrentType = 17
-	transformSlotProcessMessage      = 23
-	transformSlotProcessInput        = 24
-	transformSlotProcessOutput       = 25
+	transformSlotGetAttributes        = 8
+	transformSlotGetOutputStreamInfo  = 7
+	transformSlotSetInputType         = 15
+	transformSlotSetOutputType        = 16
+	transformSlotGetInputCurrentType  = 17
+	transformSlotGetOutputCurrentType = 18
+	transformSlotProcessMessage       = 23
+	transformSlotProcessInput         = 24
+	transformSlotProcessOutput        = 25
 )
 
 // MFT_OUTPUT_STREAM_INFO.
@@ -58,6 +59,17 @@ func (t *Transform) SetOutputType(mt *MediaType) uintptr {
 func (t *Transform) GetInputCurrentType(stream uint32) (*MediaType, error) {
 	var p unsafe.Pointer
 	r := callSlot(t.p, transformSlotGetInputCurrentType, uintptr(stream), uintptr(unsafe.Pointer(&p)))
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	return &MediaType{p: p}, nil
+}
+
+// GetOutputCurrentType returns the media type currently set on the given
+// output stream (the committed type, not the enumeration).
+func (t *Transform) GetOutputCurrentType(stream uint32) (*MediaType, error) {
+	var p unsafe.Pointer
+	r := callSlot(t.p, transformSlotGetOutputCurrentType, uintptr(stream), uintptr(unsafe.Pointer(&p)))
 	if r != 0 {
 		return nil, HResult(r)
 	}

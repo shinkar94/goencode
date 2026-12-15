@@ -48,6 +48,30 @@ func TestSoftwareMFTInputSubtypeNV12(t *testing.T) {
 	}
 }
 
+// The committed output type must carry MF_MT_MPEG2_PROFILE as a real
+// VT_UI4 attribute with eAVEncH264VProfile_Base (66). The pre-0.3.2 code
+// wrote it as a packed UI64 (SetUINT64), a type the MFT never reads, so
+// the encoder silently produced its default High profile instead.
+func TestSoftwareMFTOutputProfileBaseline(t *testing.T) {
+	if !bootProbe.Software {
+		t.Skip("no software H.264 encoder MFT on this machine")
+	}
+	e := newTestEncoder(t)
+	defer e.Close()
+	outMT, err := e.t.GetOutputCurrentType(0)
+	if err != nil {
+		t.Fatalf("GetOutputCurrentType: %v", err)
+	}
+	defer outMT.Release()
+	profile, err := outMT.GetUINT32(&mf.MTMpeg2Profile)
+	if err != nil {
+		t.Fatalf("GetUINT32(MF_MT_MPEG2_PROFILE): %v", err)
+	}
+	if profile != h264ProfileBaseline {
+		t.Fatalf("output profile %d, want %d (Baseline)", profile, h264ProfileBaseline)
+	}
+}
+
 // Options.LowLatency must reach the MFT: the encoder's ICodecAPI view
 // reports CODECAPI_AVLowLatencyMode = VT_BOOL TRUE after construction.
 func TestSoftwareMFTLowLatencyMode(t *testing.T) {

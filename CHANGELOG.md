@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.3.2 - 2026-12-15
+
+### Fixed
+
+- **software MFT teardown**: the async event-pump channels (`needInput`,
+  `haveOutput`, `drained`, `errCh`, `pumpDone`) were never initialized —
+  nil since v0.1.0. On machines where the encoder MFT engages async mode,
+  `Encode` burned a 2 s timeout per frame and pump exit panicked on
+  `close(nil)`; worse, `Close` released the `IMFTransform` and
+  `IMFMediaEventGenerator` references (two AddRefs of one COM object)
+  while the pump goroutine was still parked inside
+  `IMFMediaEventGenerator::GetEvent` — a use-after-free. The channels are
+  now allocated when async mode engages, and `Close` stops the pump with
+  a sentinel (a `stopping` flag plus a synthetic `MEError` posted through
+  `QueueEvent`) and joins it (2 s bound) before any reference is
+  released; if the pump does not exit, both references are deliberately
+  leaked instead of released under a live pump. Sync-mode machines are
+  behavior-identical to before.
+
+- **H.264 output profile attribute**: `MF_MT_MPEG2_PROFILE` was written
+  with a packed `SetUINT64` (a UI8 idiom miscopied onto an enum
+  attribute), so the encoder MFT — which reads it as VT_UI4 — silently
+  ignored it and produced its default profile (SPS `profile_idc`
+  77/Main on the dev bench; 0x64/High in the captured v0.3.1 sample)
+  instead of Baseline. It is now a plain `SetUINT32(..., 66)`
+  (`eAVEncH264VProfile_Base`), proven by readback of the committed output
+  type and by the live SPS `profile_idc == 66` assertion.
+
 ## v0.3.1 - 2026-12-02
 
 ### Fixed

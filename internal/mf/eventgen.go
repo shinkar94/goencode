@@ -2,11 +2,17 @@
 
 package mf
 
-import "unsafe"
+import (
+	"unsafe"
 
-// IMFMediaEventGenerator vtable slots.
+	"golang.org/x/sys/windows"
+)
+
+// IMFMediaEventGenerator vtable slots (IUnknown 0-2, declaration order
+// from mfobjects.h: GetEvent, BeginGetEvent, EndGetEvent, QueueEvent).
 const (
-	eventGenSlotGetEvent = 3
+	eventGenSlotGetEvent   = 3
+	eventGenSlotQueueEvent = 6
 )
 
 // IMFMediaEvent vtable slots.
@@ -35,4 +41,10 @@ func (e *EventGenerator) GetEvent(flags uint32) (uint32, uintptr, error) {
 	callSlot(ev, eventSlotGetType, uintptr(unsafe.Pointer(&typ)))
 	callSlot(ev, eventSlotGetStatus, uintptr(unsafe.Pointer(&status)))
 	return typ, status, nil
+}
+
+// QueueEvent posts a synthetic event into the generator's queue (used to
+// wake a pump parked in the blocking GetEvent). pvValue stays nil.
+func (e *EventGenerator) QueueEvent(typ uint32, extType *windows.GUID, status uintptr) uintptr {
+	return callSlot(e.p, eventGenSlotQueueEvent, uintptr(typ), uintptr(unsafe.Pointer(extType)), status, 0)
 }
