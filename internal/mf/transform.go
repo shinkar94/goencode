@@ -122,16 +122,38 @@ func (t *Transform) ProcessInput(s *Sample) error {
 // ProcessOutput drains one output sample on stream 0 into the provided
 // sample (caller-allocated buffer inside; required for non-PROVIDES MFTs).
 func (t *Transform) ProcessOutput(out *Sample) (status uint32, err error) {
+	s, status, err := t.ProcessOutputSample(out)
+	if s != nil {
+		// The MFT handed back its own sample even for a caller-allocated
+		// request (should not happen; do not leak it).
+		s.Release()
+	}
+	return status, err
+}
+
+// ProcessOutputSample drains one output sample on stream 0. out may be nil
+// for MFT_OUTPUT_STREAM_PROVIDES_SAMPLES streams — the MFT-provided sample
+// is then returned (caller releases it). Returns (nil, status, err) when
+// the call fails.
+func (t *Transform) ProcessOutputSample(out *Sample) (*Sample, uint32, error) {
 	var buf OutputDataBuffer
 	var global uint32
 	buf.StreamID = 0
-	buf.Sample = out.p
-	r := callSlot(t.p, transformSlotProcessOutput, 0, 1, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&global)))
-	status = buf.Status
-	if r != 0 {
-		return status, HResult(r)
+	if out != nil {
+		buf.Sample = out.p
 	}
-	return status, nil
+	r := callSlot(t.p, transformSlotProcessOutput, 0, 1, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&global)))
+	status := buf.Status
+	if r != 0 {
+		return nil, status, HResult(r)
+	}
+	if buf.Sample == nil {
+		return nil, status, nil
+	}
+	if out != nil && buf.Sample == out.p {
+		return nil, status, nil // our own sample came back, no new reference
+	}
+	return &Sample{p: buf.Sample}, status, nil
 }
 
 // QueryEventGenerator returns the IMFMediaEventGenerator view of the MFT.
@@ -161,6 +183,18 @@ func CreateTransformFromActivation(activate unsafe.Pointer) (*Transform, error) 
 	Release(activate)
 	if r != 0 || obj == nil {
 		return nil, fmt.Errorf("ActivateObject: hr=0x%08x", r)
+	}
+	return &Transform{p: obj}, nil
+}
+
+// NewTransformFromActivation activates an IMFActivate into an IMFTransform
+// WITHOUT releasing the activation object — the caller keeps it alive for
+// retries (driver activations can return S_OK with a nil object right
+// after a probe cycle; hw-mft-lab discipline).
+func NewTransformFromActivation(activate unsafe.Pointer) (*Transform, error) {
+	obj, r := ActivateObject(activate, &IIDIMFTransform)
+	if r != 0 || obj == nil {
+		return nil, fmt.Errorf("ActivateObject: hr=0x%08x (nil object=%v)", r, obj == nil)
 	}
 	return &Transform{p: obj}, nil
 }

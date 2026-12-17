@@ -3,6 +3,7 @@
 package mf
 
 import (
+	"errors"
 	"fmt"
 	"unsafe"
 )
@@ -24,6 +25,14 @@ const (
 	bufferSlotUnlock           = 4
 	bufferSlotGetCurrentLength = 5
 	bufferSlotSetCurrentLength = 6
+)
+
+// IMF2DBuffer vtable slots (IUnknown 0-2 + declaration order from
+// mfobjects.h: Lock2D, Unlock2D, GetContiguousLength).
+const (
+	buf2dSlotLock2D              = 3
+	buf2dSlotUnlock2D            = 4
+	buf2dSlotGetContiguousLength = 5
 )
 
 // HResult is a Media Foundation/COM HRESULT.
@@ -149,6 +158,66 @@ func SampleBytes(s *Sample) ([]byte, error) {
 		return nil, HResult(r)
 	}
 	return sampleBytesBuffer0(s)
+}
+
+// SampleBytes2D reads the first buffer of a sample, IMF2DBuffer::Lock2D
+// first (the canonical read for 2D / DXGI-backed buffers where a plain
+// IMFMediaBuffer::Lock yields nothing — hw-mft-lab discipline), falling
+// back to the contiguous Lock path for ordinary memory buffers.
+func SampleBytes2D(s *Sample) ([]byte, error) {
+	var bufPtr unsafe.Pointer
+	r := callSlot(s.p, sampleSlotGetBufferByIndex, 0, uintptr(unsafe.Pointer(&bufPtr)))
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	defer Release(bufPtr)
+
+	if data, err := bufferBytes2D(bufPtr); err == nil {
+		return data, nil
+	}
+	// Contiguous fallback: ConvertToContiguousBuffer + Lock.
+	if r := callSlot(s.p, sampleSlotConvertContiguous); r != 0 {
+		return nil, HResult(r)
+	}
+	return sampleBytesBuffer0(s)
+}
+
+// bufferBytes2D copies a single IMFMediaBuffer via IMF2DBuffer::Lock2D;
+// err != nil when the buffer is not 2D or the 2D lock fails.
+func bufferBytes2D(bufPtr unsafe.Pointer) ([]byte, error) {
+	b2d, hr := QueryInterface(bufPtr, &IIDIMF2DBuffer)
+	if hr != 0 || b2d == nil {
+		return nil, HResult(hr)
+	}
+	defer Release(b2d)
+	var scanline unsafe.Pointer
+	var pitch int32
+	if r := callSlot(b2d, buf2dSlotLock2D, uintptr(unsafe.Pointer(&scanline)), uintptr(unsafe.Pointer(&pitch))); r != 0 {
+		return nil, HResult(r)
+	}
+	unlock2D := func() {
+		callSlot(b2d, buf2dSlotUnlock2D, uintptr(unsafe.Pointer(&scanline)), uintptr(unsafe.Pointer(&pitch)))
+	}
+	if scanline == nil || pitch == 0 {
+		unlock2D()
+		return nil, errors.New("mf: Lock2D returned null scanline/pitch")
+	}
+	// Size: the 2D contiguous length, capped by the buffer's current
+	// length (the actual filled byte count) when the buffer reports one.
+	var contiguous uint32
+	callSlot(b2d, buf2dSlotGetContiguousLength, uintptr(unsafe.Pointer(&contiguous)))
+	var cb uint32
+	callSlot(bufPtr, bufferSlotGetCurrentLength, uintptr(unsafe.Pointer(&cb)))
+	if cb == 0 || (contiguous != 0 && contiguous < cb) {
+		cb = contiguous
+	}
+	absPitch := int(pitch)
+	if absPitch < 0 {
+		absPitch = -absPitch
+	}
+	out := append([]byte(nil), unsafe.Slice((*byte)(scanline), uintptr(absPitch))[:cb]...)
+	unlock2D()
+	return out, nil
 }
 
 // sampleBytesBuffer0 copies the first buffer of the sample.

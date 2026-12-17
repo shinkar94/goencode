@@ -16,11 +16,19 @@ var (
 	VideoFormatH264      = guid(0x34363248, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}) // 'H264'
 )
 
+// MFT_FRIENDLY_NAME_Attribute (mftransform.h:1300) — the activation store
+// attribute carrying the encoder MFT's friendly name.
+var MFTFriendlyName = guid(0x314FFBAE, 0x5B41, 0x4C95, [8]byte{0x9C, 0x19, 0x4E, 0x7D, 0x58, 0x6F, 0xAC, 0xE3})
+
 // Interface IIDs.
 var (
 	IIDIMFTransform           = guid(0xBF94C121, 0x5B05, 0x4E6F, [8]byte{0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D})
 	IIDIMFMediaEventGenerator = guid(0x2CD0BD52, 0xBCD5, 0x4B89, [8]byte{0xB6, 0x2C, 0xEA, 0xDC, 0x0C, 0x03, 0x1E, 0x7D})
 	IIDIMFMediaBuffer         = guid(0x045FA593, 0x8799, 0x42B8, [8]byte{0xBC, 0x8D, 0x89, 0x68, 0xC6, 0x45, 0x35, 0x07})
+	// IID_IMF2DBuffer (mfobjects.h) — 2D buffers (DXGI-backed) lock via
+	// IMF2DBuffer::Lock2D; a plain IMFMediaBuffer::Lock yields nothing
+	// on them (hw-mft-lab discipline).
+	IIDIMF2DBuffer = guid(0x7DC9D5F9, 0x9ED9, 0x44EC, [8]byte{0x9B, 0xBF, 0x06, 0x00, 0xBB, 0x58, 0x9F, 0xBB})
 
 	// GUID_NULL (extended-type GUID of ordinary events, mfobjects.h).
 	GUIDNull = guid(0, 0, 0, [8]byte{})
@@ -46,6 +54,7 @@ var (
 const (
 	FlagSyncMFT       = 0x00000001
 	FlagAsyncMFT      = 0x00000002
+	FlagHardware      = 0x00000004
 	FlagLocalMFT      = 0x00000010
 	FlagSortAndFilter = 0x00000040
 )
@@ -67,11 +76,21 @@ const (
 	METransformDrainComplete = 603
 
 	MFTMessageCommandDrain           = 0x1
+	MFTMessageSetD3DManager          = 0x2 // MFT_MESSAGE_SET_D3D_MANAGER (mftransform.h:167)
 	MFTMessageNotifyBeginStreaming   = 0x10000000
 	MFTMessageNotifyEndStreaming     = 0x10000001
 	MFTMessageNotifyStartOfStreaming = 0x10000003
 
 	MFETransformNeedMoreInput = 0xC00D6D72
+	// MF_E_TRANSFORM_STREAM_CHANGE: the async MFT renegotiated its output
+	// (dynamic format change) — requery stream info and reapply the output
+	// type, then retry ProcessOutput (hw-mft-lab discipline).
+	MFETransformStreamChange = 0xC00D6D61
+
+	// MFT_OUTPUT_STREAM_PROVIDES_SAMPLES (mftransform.h:132): the MFT
+	// allocates its own output samples — pass a nil sample to
+	// ProcessOutput and release the one it returns.
+	OutputStreamProvidesSamples = 0x100
 )
 
 func guid(data1 uint32, data2, data3 uint16, data4 [8]byte) windows.GUID {

@@ -24,6 +24,8 @@ var (
 	procMFCreateMediaType    = mfplat.NewProc("MFCreateMediaType")
 	procMFCreateSample       = mfplat.NewProc("MFCreateSample")
 	procMFCreateMemoryBuffer = mfplat.NewProc("MFCreateMemoryBuffer")
+
+	procMFCreateDXGIDeviceManager = mfplat.NewProc("MFCreateDXGIDeviceManager")
 )
 
 var (

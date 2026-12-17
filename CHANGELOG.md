@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.4.0 - 2026-12-17
+
+### Added
+
+- **hardware MFT backend (Phase A, windows/amd64)**: `Options.Backend` is
+  a new additive knob — `""` / `"software"` keep today's behavior
+  unchanged, `"auto"` attempts a hardware H.264 encoder MFT with
+  unconditional software fallback, `"hardware"` fails honestly instead of
+  falling back. The hardware path is fed per-frame **system-memory NV12**
+  (the `Frame` contract is unchanged — no capture-side change, no DXGI
+  textures yet). Every handshake step is ported from the proven
+  hw-mft-lab discipline:
+  - enumeration with `MFT_ENUM_FLAG_HARDWARE|ASYNCMFT`, NV12 → H264, on
+    the correct video-encoder category;
+  - Store codec extensions are skipped by friendly name (contains
+    "extension", case-insensitive) — their activation fail-fasts natively
+    in msvpxenc.dll (0xc0000409), uncapturable in-process;
+  - the D3D device is created on the adapter matching the MFT's PCI vendor
+    (intel 0x8086 / nvidia 0x10DE / amd 0x1002) BEFORE any other attach: a
+    failed foreign-adapter attach poisons the Intel QSV runtime
+    per-process; unmatched adapters fall back foreign-first, primary last
+    (the documented caveat);
+  - probe = throwaway activation + `UnlockAsync` +
+    `MFT_MESSAGE_SET_D3D_MANAGER` + `SetOutputType(H264)` +
+    `SetInputType(NV12)` before committing; the final activation is
+    retried (driver activations can return S_OK with a nil object right
+    after a probe cycle);
+  - dual `UnlockAsync`, async event pump with NeedInput flow control, and
+    an output drain loop (a hardware MFT can signal HaveOutput ahead of a
+    ready access unit and will not re-arm NeedInput until every signaled
+    output has been pulled);
+  - input ownership: one fresh `MFCreateMemoryBuffer` copy per frame
+    (never rewritten), the encoder's Go-side reference is released when
+    the pump announces the NEXT NeedInput (live set bounded to in-flight
+    frames), and any outstanding reference dies in Close after drain +
+    `NOTIFY_END_STREAMING` + transform release;
+  - output read IMF2DBuffer::Lock2D-first with the contiguous Lock
+    fallback; stream-change (`MF_E_TRANSFORM_STREAM_CHANGE` 0xC00D6D61)
+    handling requeries the stream info, reapplies the output type and
+    keeps going.
+- `HardwareUnavailableError` — returned by `NewEncoder` for
+  `Backend:"hardware"` (and cached `"auto"` failures) when no hardware
+  encoder MFT proves out: carries the `ProbeResult` snapshot and
+  per-candidate failure lines (name, HRESULT, adapter LUID). Probe
+  failures are cached per process (a wrong first attach can poison a
+  vendor runtime for the whole process life).
+- `BackendInfo` / `Informer` — optional diagnostics interface on
+  `Encoder` (type-assert to read): backend, vendor token ("intel" /
+  "nvidia" / "amd"), the matched adapter's DXGI LUID and a detail line;
+  the software backend reports itself with empty vendor/LUID.
+
+### Changed
+
+- `Options.PreferHardware` now does what its documentation always
+  promised: when `Backend` is empty it acts as the alias of `"auto"`
+  (probe-gated hardware first, software fallback). An explicit `Backend`
+  value takes precedence. The default (`""` without `PreferHardware`)
+  stays software.
+- `Options.LowLatency` applies to both backends (documented as
+  software-only before); a hardware MFT without ICodecAPI keeps the
+  default buffered pipeline.
+- windows/386: the hardware backend is build-tag excluded (amd64-only).
+  `Backend:"auto"` / `PreferHardware` behave as software with one fallback
+  log line; `Backend:"hardware"` returns the honest
+  `HardwareUnavailableError`. 386 behavior is otherwise unchanged.
+- New internal packages (`internal/mf` extensions and `internal/d3d`) —
+  the public API change is additive only; existing signatures and the
+  software construction path are untouched.
+
 ## v0.3.3 - 2026-12-16
 
 ### Fixed

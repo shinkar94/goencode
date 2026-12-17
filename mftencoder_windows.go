@@ -349,6 +349,15 @@ func (e *softwareMFT) Close() error {
 // Backend implements Encoder.
 func (e *softwareMFT) Backend() string { return e.backend }
 
+// BackendInfo implements Informer: the software backend carries no adapter
+// facts; the detail names the encoder MFT class.
+func (e *softwareMFT) BackendInfo() BackendInfo {
+	return BackendInfo{
+		Backend: e.backend,
+		Detail:  "Microsoft H.264 Encoder MFT (software, system-memory NV12)",
+	}
+}
+
 func maxU32(a, b uint32) uint32 {
 	if a > b {
 		return a
