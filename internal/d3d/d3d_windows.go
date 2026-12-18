@@ -268,3 +268,14 @@ func (d *Device) RemovedReason() uint32 {
 	}
 	return uint32(call(d.dev, devSlotGetDeviceRemoved))
 }
+
+// DeviceRemovedReason is RemovedReason for a RAW device pointer — the
+// caller-owned device in the GPU zero-copy path (goencode holds the opaque
+// pointer, not a Device wrapper, and must not release it). Slot 39
+// (ID3D11Device::GetDeviceRemovedReason); 0 = device alive, nil dev = 0.
+func DeviceRemovedReason(dev unsafe.Pointer) uint32 {
+	if dev == nil {
+		return 0
+	}
+	return uint32(call(dev, devSlotGetDeviceRemoved))
+}

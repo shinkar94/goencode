@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"unsafe"
 )
 
 // Frame is a raw NV12 frame: Height Y rows of Stride bytes, then Height/2
@@ -68,6 +69,16 @@ type Options struct {
 	// HardwareUnavailableError instead of silently falling back).
 	// Any other value fails the constructor.
 	Backend string
+	// ColorSpace selects the VideoProcessor color-space setup of the GPU
+	// zero-copy backend (NewGPUEncoder). The zero value is the proven
+	// BT.601 studio default — byte-parity with the CPU conversion path
+	// (goframeproc pkg/yuv semantics) is lab-proven. Other values fail the
+	// NewGPUEncoder constructor: an HDR/BT.2020 branch is a planned Phase
+	// B+ hook (design-record decision В5 — the parameter seam exists, the
+	// HDR pipeline does not yet). The system-memory hardware and software
+	// backends ignore this field: their input contract is already-converted
+	// NV12, so the color conversion belongs to the caller there.
+	ColorSpace ColorSpace
 }
 
 // Backend knob values for Options.Backend.
@@ -124,6 +135,115 @@ type BackendInfo struct {
 // implementations.
 type Informer interface {
 	BackendInfo() BackendInfo
+}
+
+// ColorSpace parameterizes the VideoProcessor color-space setup of the GPU
+// zero-copy backend (design-record decision В5): the D3D11 VP stream and
+// output color-space bits are derived from this knob, not hard-coded. The
+// zero value is the proven default; every other value is rejected by
+// NewGPUEncoder until its branch is implemented (honest failure, no silent
+// substitution).
+type ColorSpace int
+
+const (
+	// ColorSpaceBT601Studio is the proven default: BT.601 matrix with
+	// studio (16..235) Y range — byte-parity with the CPU conversion path
+	// (goframeproc pkg/yuv BT.601 studio semantics) is proven on the lab
+	// bench (PSNR 99.00 on desktop rows). The HDR/BT.2020 value arrives as
+	// a new constant in a later phase; code must not assume only this
+	// value exists.
+	ColorSpaceBT601Studio ColorSpace = 0
+)
+
+// vpColorSpaceBits maps the public knob to the D3D11_VIDEO_PROCESSOR_COLOR_SPACE
+// bits (d3d11.h:10778): Usage=0 (progressive), RGB_Range=0 (full-range RGB
+// in), YCbCr_Matrix=0 (BT.601), YCbCr_xvYCC=0, Nominal_Range=1 (16..235
+// studio range out) — the hw-mft-lab vpColorSpace601Studio value, proven
+// byte-parity. Unknown values error: the seam is implemented, the HDR
+// branch is Phase B+.
+func (c ColorSpace) vpColorSpaceBits() (uint32, error) {
+	switch c {
+	case ColorSpaceBT601Studio:
+		return 1 << 4, nil
+	default:
+		return 0, fmt.Errorf("goencode: unsupported ColorSpace %d (only the proven BT.601 studio default exists; the HDR/BT.2020 branch is a planned Phase B+ hook)", int(c))
+	}
+}
+
+// TextureFrame is one resident BGRA frame for the GPU zero-copy path: the
+// duplication texture as an opaque ID3D11Texture2D pointer, straight from
+// the capture layer. Tex is READ-ONLY for the encoder (one VideoProcessor
+// input view is created and released around the synchronous conversion; the
+// encoder never writes the texture).
+//
+// Requirements (the VP input contract, proven in hw-mft-lab): BGRA8
+// (DXGI_FORMAT_B8G8R8A8_UNORM), default usage, created with the
+// D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET binds — some
+// drivers reject VP input views without RENDER_TARGET. The source may be
+// any even positive size; the VideoProcessor scales it to the encoder's
+// configured size. The caller may release the texture right after
+// EncodeTexture returns (the encoder's synchronous GPU work is done).
+//
+// The frame carries NO cursor: the GPU path hands over the desktop texture
+// as-is (owner decision В3 — cursor overlay belongs to the client).
+type TextureFrame struct {
+	Tex           unsafe.Pointer // ID3D11Texture2D* (BGRA8, read-only)
+	Width, Height int            // source pixel size
+	PTS           int64          // presentation timestamp in frames
+}
+
+// GPUEncoder is the Phase B zero-copy encoder: a hardware H.264 encoder MFT
+// bound to the CALLER's D3D11 device (the capture device), fed per-frame
+// unique NV12 textures produced on that device by goencode's VideoProcessor
+// stage. The Encoder methods remain available (Encode takes the unchanged
+// system-memory NV12 Frame contract; on this encoder the MFT is simply
+// bound to the caller's device instead of a goencode-owned one).
+//
+// Ownership contract (design-record §4b, decision В4 release-after-submit):
+// every EncodeTexture call converts into a FRESH NV12 texture — nothing the
+// MFT has seen is ever rewritten; the encoder drops its own texture
+// reference right after ProcessInput returns (the MF sample/buffer chain
+// and the MFT hold their own references; D3D11 defers actual destruction
+// until queued GPU work completes). Submit is gated on NeedInput and the
+// output is drained until a packet emerges (the hardware pump discipline).
+type GPUEncoder interface {
+	Encoder
+	// EncodeTexture converts one resident BGRA frame to NV12 ON THE GPU
+	// (VideoProcessor, Options.ColorSpace — BT.601 studio default) and
+	// submits it. Packets flow as []Packet like Encoder.Encode; like that
+	// method, it may return (nil, nil) when the pipeline is warming up.
+	EncodeTexture(f TextureFrame) ([]Packet, error)
+}
+
+// gpuBuild is the GPU-construction seam behind NewGPUEncoder: the real
+// windows/amd64 builder in production, an honest unavailable answer on
+// windows/386. Injectable like hwBuild so constructor tests run without
+// Media Foundation.
+var gpuBuild = gpuBuildTarget
+
+// NewGPUEncoder builds a hardware encoder bound to the caller's D3D11
+// device (the capture device). The device flows as an opaque pointer:
+// goencode never imports capture packages and never releases the caller's
+// device.
+//
+// The hardware encoder MFT is chosen by vendor match with the device's
+// adapter (the adapter is FIXED by the device — it is probed, never
+// shopped): NVIDIA capture device → NVIDIA MFT (true zero-copy), Intel →
+// QSV. No matching hardware MFT proves out → *HardwareUnavailableError
+// (fall back to NewEncoder with the system-memory hardware backend or
+// software). Options.Backend is ignored — NewGPUEncoder is inherently the
+// hardware path. Width/Height must be positive and even.
+func NewGPUEncoder(opts Options, device unsafe.Pointer) (GPUEncoder, error) {
+	if device == nil {
+		return nil, errors.New("goencode: NewGPUEncoder requires a non-nil ID3D11Device pointer (the capture device)")
+	}
+	if opts.Width <= 0 || opts.Height <= 0 || opts.Width%2 != 0 || opts.Height%2 != 0 {
+		return nil, errors.New("goencode: width/height must be positive and even")
+	}
+	if _, err := opts.ColorSpace.vpColorSpaceBits(); err != nil {
+		return nil, err
+	}
+	return gpuBuild(opts, device)
 }
 
 // ErrNoEncoder is returned by NewEncoder when no usable H.264 encoder MFT

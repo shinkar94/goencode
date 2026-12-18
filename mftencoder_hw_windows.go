@@ -169,6 +169,15 @@ type hwMFT struct {
 	pullFn            func(pts int64) ([]Packet, bool, error)
 	releaseSample     func(s *mf.Sample)
 	refreshAndReapply func() error
+
+	// removedReason overrides the device-removed diagnostic source: the
+	// GPU zero-copy path owns NO device (the caller's device flows in as
+	// an opaque pointer, dev stays nil), so it hooks this to read
+	// ID3D11Device::GetDeviceRemovedReason from the CALLER's device —
+	// without the hook a caller-device removal would be reported as
+	// 0x00000000 (alive) exactly when the truth matters. nil = the default
+	// (the owned d3d.Device, nil-guarded).
+	removedReason func() uint32
 }
 
 // hwProbeTarget is the windows/amd64 hardware builder behind hwProbeImpl:
@@ -573,13 +582,23 @@ func (e *hwMFT) newInputSample(f Frame) (*mf.Sample, error) {
 	return mf.NewNV12Sample(f.Data, f.PTS*tick100ns/e.fps, tick100ns/e.fps)
 }
 
+// removedReasonNow surfaces the device-removed diagnostic through the
+// hook (the GPU path reads the CALLER's device), defaulting to the owned
+// d3d.Device (nil-guarded to 0).
+func (e *hwMFT) removedReasonNow() uint32 {
+	if e.removedReason != nil {
+		return e.removedReason()
+	}
+	return e.dev.RemovedReason()
+}
+
 // submit submits one input sample (test seam aware).
 func (e *hwMFT) submit(s *mf.Sample) error {
 	if e.submitInput != nil {
 		return e.submitInput(s)
 	}
 	if err := e.t.ProcessInput(s); err != nil {
-		return fmt.Errorf("ProcessInput: %w (deviceRemovedReason=0x%08x)", err, e.dev.RemovedReason())
+		return fmt.Errorf("ProcessInput: %w (deviceRemovedReason=0x%08x)", err, e.removedReasonNow())
 	}
 	return nil
 }
@@ -629,14 +648,21 @@ func (e *hwMFT) Encode(f Frame) ([]Packet, error) {
 	}
 	e.inFlight = sample // our reference: released at the next NeedInput or in Close
 
-	// Drain outputs until one packet emerges: an async hardware encoder
-	// can post HaveOutput ahead of a ready access unit (ProcessOutput
-	// answers NEED_MORE_INPUT) and queue further outputs — it will not
-	// re-arm METransformNeedInput until every signaled output has been
-	// pulled (the lab pulls on every HaveOutput event). The counter makes
-	// this safe against coalescing: every HaveOutput increments it, every
-	// consumption here is followed by exactly one pull attempt, so no
-	// signaled output is ever left unpulled.
+	return e.drainUntilPacket(f.PTS)
+}
+
+// drainUntilPacket drains outputs until one packet emerges: an async
+// hardware encoder can post HaveOutput ahead of a ready access unit
+// (ProcessOutput answers NEED_MORE_INPUT) and queue further outputs — it
+// will not re-arm METransformNeedInput until every signaled output has been
+// pulled (the lab pulls on every HaveOutput event). The counter makes this
+// safe against coalescing: every HaveOutput increments it, every
+// consumption here is followed by exactly one pull attempt, so no signaled
+// output is ever left unpulled. Returns (nil, nil) at the HaveOutput TTL —
+// the packet arrives on the next Encode/EncodeTexture call. Shared by the
+// system-memory Encode path and the GPU EncodeTexture path. Called with mu
+// held.
+func (e *hwMFT) drainUntilPacket(pts int64) ([]Packet, error) {
 	deadline := time.Now().Add(hwHaveOutputTTL)
 	for {
 		if !e.waitSignal(&e.haveOutputCount, e.haveOutputTick, time.Until(deadline)) {
@@ -645,7 +671,7 @@ func (e *hwMFT) Encode(f Frame) ([]Packet, error) {
 			}
 			return nil, nil // the packet arrives on the next Encode call
 		}
-		pkts, retry, err := e.pull(f.PTS)
+		pkts, retry, err := e.pull(pts)
 		if err != nil {
 			return nil, err
 		}
@@ -747,7 +773,7 @@ func (e *hwMFT) handleOutputError(err error) ([]Packet, bool, error) {
 			return nil, true, nil
 		}
 	}
-	return nil, false, fmt.Errorf("ProcessOutput: %w (deviceRemovedReason=0x%08x)", err, e.dev.RemovedReason())
+	return nil, false, fmt.Errorf("ProcessOutput: %w (deviceRemovedReason=0x%08x)", err, e.removedReasonNow())
 }
 
 // Close implements Encoder: drains the MFT, notifies end of streaming

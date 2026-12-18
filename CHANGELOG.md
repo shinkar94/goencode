@@ -1,5 +1,83 @@
 # Changelog
 
+## v0.5.0 - 2026-12-18 (draft — working tree, unreleased)
+
+### Added
+
+- **GPU zero-copy backend (Phase B, windows/amd64)**: `NewGPUEncoder(opts,
+  device)` builds a hardware H.264 encoder MFT bound to the CALLER's D3D11
+  device (the capture device), fed per-frame GPU-converted NV12 textures —
+  the CPU BGRA→NV12 conversion, the DDA staging readback and the NV12
+  upload disappear. The device flows as an opaque `unsafe.Pointer` (no
+  capture-package imports; goencode never releases the caller's device).
+  The `GPUEncoder` interface embeds `Encoder` and adds
+  `EncodeTexture(TextureFrame{Tex, Width, Height, PTS})`: the resident BGRA
+  texture is read-only, converts to NV12 on the GPU (VideoProcessor),
+  wraps via `MFCreateDXGISurfaceBuffer` and submits into the D3D-bound MFT;
+  packets flow as `[]Packet` like `Encoder.Encode`. Ported from the proven
+  hw-mft-lab dxgi input mode:
+  - the device's adapter is PROBED (`IDXGIDevice::GetAdapter` →
+    `GetDesc1`) and the hardware encoder MFT is chosen by vendor match
+    with that adapter — the adapter is fixed, so there is no LUID shopping
+    and no foreign attach (the Intel-QSV poisoning discipline); no
+    vendor-matched MFT proves out → `HardwareUnavailableError` (fall back
+    to the `NewEncoder` system-memory hardware path or software);
+  - ownership (decision В4, release-after-submit — the B0 lab legs: zero
+    faults, VRAM plateauing over 21000 frames on both vendors): every
+    frame converts into a FRESH NV12 texture — nothing the MFT has seen is
+    ever rewritten; the encoder drops its own texture/buffer/sample
+    references right after `ProcessInput` returns (the MFT holds its own
+    chain, D3D11 defers destruction until queued GPU work completes), so
+    nothing is held to Close; the wind-down is drain →
+    `NOTIFY_END_STREAMING` → pump sentinel/join → transform → device
+    manager → VP stage, and the caller's device is never released;
+  - flow control reuses the hardware pump discipline: the NeedInput gate
+    before submit and the drain-until-packet HaveOutput loop (the shared
+    drain loop was factored out of the v0.4.0 `Encode` — behavior
+    unchanged there);
+  - the frame carries NO cursor (decision В3 — GPU frames are cursor-less;
+    the cursor overlay belongs to the client).
+- `Options.ColorSpace` / `ColorSpaceBT601Studio` — the VideoProcessor
+  color-space parameterization seam (decision В5): BT.601 studio range
+  (16..235) is the zero-value, proven default — byte-parity with the CPU
+  conversion path is lab-proven; any other value fails the
+  `NewGPUEncoder` constructor (honest failure — the HDR/BT.2020 branch is
+  a planned Phase B+ hook, not a silent substitution). The field is
+  ignored by the system-memory hardware and software backends (their input
+  contract is already-converted NV12 — the conversion belongs to the
+  caller there).
+- windows/386: `NewGPUEncoder` validates its arguments, then answers
+  honestly with `HardwareUnavailableError` ("requires windows/amd64") —
+  the 386 tablet keeps the software path (the hardware stub precedent).
+
+### Changed
+
+- `internal/mf` gains the `MFCreateDXGISurfaceBuffer` wrapper and
+  `internal/d3d` gains the VideoProcessor stage and the device→adapter
+  probe — additive; the v0.4.0 system-memory hardware backend and the
+  software backend are untouched. Recorded finding: the hw-mft-lab notes
+  carry a constant NAMED `iidIDXGIDevice1` whose VALUE
+  ({54ec77fa-1377-4426-8d32-0a2c0e5d3c8e}) matches NEITHER
+  `IID_IDXGIDevice` ({54ec77fa-1377-44e6-8c32-88fd5f44c84c}, dxgi.h:3118)
+  NOR `IID_IDXGIDevice1` ({77db970f-6276-48ba-ba28-070143b4392c}) — the
+  lab QI'd for IDXGIDevice1 with a value matching no interface, which
+  fully explains the recorded E_NOINTERFACE/"broken interface resolution"
+  bench quirk. goencode uses the SDK-true `IID_IDXGIDevice` value, proven
+  live on both adapters of the i7 bench, and pinned by tests.
+- GPU-path device-removal diagnostics: the hardware backend's
+  `deviceRemovedReason` read moved behind a `removedReason` hook on the
+  shared hwMFT — the system-memory path keeps reading its owned device,
+  and the GPU path overrides the hook to read the CALLER's device
+  (`ID3D11Device::GetDeviceRemovedReason`, slot 39). Without the hook a
+  caller-device removal was reported as 0x00000000 (alive) exactly when
+  the truth mattered.
+- GPU-path VideoProcessor frame-rate pinning documented: the VP
+  enumerator content-desc input/output rates are pinned to 30/1 (the
+  lab's proven pass-through shape) regardless of `Options.Framerate` —
+  inert by construction (rate hints only; the MFT media types carry the
+  configured fps, and frame-at-a-time progressive Blt has no rate
+  semantics; PTS/duration flow from the frame).
+
 ## v0.4.0 - 2026-12-17
 
 ### Added
