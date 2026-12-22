@@ -169,6 +169,10 @@ type hwMFT struct {
 	pullFn            func(pts int64) ([]Packet, bool, error)
 	releaseSample     func(s *mf.Sample)
 	refreshAndReapply func() error
+	// queueSentinel is the Close sentinel test seam (nil = the real
+	// e.eg.QueueEvent(MEError); see sentinelHR) — the software seam
+	// shape.
+	queueSentinel func() uintptr
 
 	// removedReason overrides the device-removed diagnostic source: the
 	// GPU zero-copy path owns NO device (the caller's device flows in as
@@ -611,6 +615,20 @@ func (e *hwMFT) pull(pts int64) ([]Packet, bool, error) {
 	return e.pullOutput(pts)
 }
 
+// sentinelHR queues the synthetic MEError that wakes the pump's blocking
+// GetEvent at Close: the injected seam in tests, the real QueueEvent on
+// the event generator in production, 0 (success) when there is no
+// generator at all (fakes with nil eg). Returns the QueueEvent HRESULT.
+func (e *hwMFT) sentinelHR() uintptr {
+	if e.queueSentinel != nil {
+		return e.queueSentinel()
+	}
+	if e.eg != nil {
+		return e.eg.QueueEvent(mf.MEError, &mf.GUIDNull, 0)
+	}
+	return 0
+}
+
 // Encode implements Encoder. Flow-controlled: one NeedInput signal per
 // submitted frame, so the MFT is never over-fed. The previous frame's
 // input sample is released exactly when the next NeedInput arrives.
@@ -781,8 +799,10 @@ func (e *hwMFT) handleOutputError(err error) ([]Packet, bool, error) {
 // buffers still live), stops and joins the pump, releases the transform,
 // then the outstanding input reference, the kept output media type, the
 // device manager and the device. A recorded pump failure is reported
-// instead of a silent success. The nil guards keep a never-attached
-// encoder (zero value, flow tests) closeable.
+// instead of a silent success; a pump that did not exit after the
+// sentinel keeps the intentional-leak path and the returned error wraps
+// ErrLeaked. The nil guards keep a never-attached encoder (zero value,
+// flow tests) closeable.
 func (e *hwMFT) Close() error {
 	e.mu.Lock()
 	if e.closed {
@@ -795,7 +815,7 @@ func (e *hwMFT) Close() error {
 	if e.t != nil {
 		e.t.ProcessMessage(mf.MFTMessageCommandDrain, 0)
 	}
-	if e.eg != nil {
+	if e.pumpDone != nil {
 		select {
 		case <-e.drained:
 		case <-time.After(drainTTL):
@@ -807,14 +827,14 @@ func (e *hwMFT) Close() error {
 		// Sentinel-stop the pump: a synthetic MEError wakes its blocking
 		// GetEvent and the stopping flag makes it return immediately.
 		e.stopping.Store(true)
-		qhr := e.eg.QueueEvent(mf.MEError, &mf.GUIDNull, 0)
+		qhr := e.sentinelHR()
 		pumpExited := false
 		select {
 		case <-e.pumpDone:
 			pumpExited = true
 		case <-time.After(pumpJoinTTL):
 		}
-		if qhr != 0 || !pumpExited {
+		if pumpJoinMustLeak(qhr, pumpExited) {
 			// Leak-not-crash: never release the MFT/event-generator references
 			// under a live pump. The outstanding input sample is safe to
 			// release (the pump never touches it).
@@ -824,11 +844,13 @@ func (e *hwMFT) Close() error {
 			perr := e.pumpFailureLocked()
 			e.mu.Unlock()
 			if perr != nil {
-				return fmt.Errorf("goencode: hardware encoder event pump failed: %w", perr)
+				return fmt.Errorf("%w (recorded pump error: %w)", ErrLeaked, perr)
 			}
-			return nil
+			return ErrLeaked
 		}
+	}
 
+	if e.eg != nil {
 		e.eg.Release()
 	}
 	if e.t != nil {

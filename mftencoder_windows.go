@@ -19,11 +19,25 @@ import (
 const (
 	needInputTTL  = 5 * time.Second
 	haveOutputTTL = 2 * time.Second
-	drainTTL      = 2 * time.Second
+)
+
+// drainTTL and pumpJoinTTL bound the Close drain and pump-join waits
+// (vars so the tests can shorten them — the hwNeedInputTTL var-seam
+// precedent; values unchanged).
+var (
+	drainTTL = 2 * time.Second
 	// pumpJoinTTL bounds the wait for the pump to leave its blocking
 	// GetEvent after the Close sentinel (stopping + synthetic MEError).
 	pumpJoinTTL = 2 * time.Second
 )
+
+// pumpJoinMustLeak reports whether Close must keep the intentional-leak
+// path: the only condition that makes releasing unsafe is a pump that was
+// not observed to exit. A failed sentinel QueueEvent no longer matters
+// once the pump has joined — the pump died on its own, and the failed
+// sentinel is then cosmetic (the broken generator that killed the pump
+// also fails the queue call).
+func pumpJoinMustLeak(qhr uintptr, pumpExited bool) bool { return !pumpExited }
 
 // h264ProfileBaseline is eAVEncH264VProfile_Base (um/codecapi.h): the
 // MF_MT_MPEG2_PROFILE value for the output type. The attribute is a plain
@@ -51,6 +65,50 @@ type softwareMFT struct {
 	// stopping is set by Close: the pump then exits at its next GetEvent
 	// return without touching the channels.
 	stopping atomic.Bool
+
+	// queueSentinel is the Close sentinel test seam (nil = the real
+	// e.eg.QueueEvent(MEError); see sentinelHR).
+	queueSentinel func() uintptr
+
+	// pumpFailed is the pump's first error, surfaced forever after
+	// (mu-guarded — see pumpFailureLocked).
+	pumpFailed error
+}
+
+// sentinelHR queues the synthetic MEError that wakes the pump's blocking
+// GetEvent at Close: the injected seam in tests, the real QueueEvent on
+// the event generator in production, 0 (success) when there is no
+// generator at all (fakes with nil eg). Returns the QueueEvent HRESULT.
+func (e *softwareMFT) sentinelHR() uintptr {
+	if e.queueSentinel != nil {
+		return e.queueSentinel()
+	}
+	if e.eg != nil {
+		return e.eg.QueueEvent(mf.MEError, &mf.GUIDNull, 0)
+	}
+	return 0
+}
+
+// pumpFailureLocked lifts the pump's first error (non-blocking), the
+// mirror of the hardware backend's: the error is stored so every later
+// Encode and Close report it too — after pump death the gates can never
+// re-arm, and without this a failure would surface as an endless
+// clean-looking zero-packet stream. Called with mu held; the pump never
+// touches the field.
+func (e *softwareMFT) pumpFailureLocked() error {
+	if e.pumpFailed != nil {
+		return e.pumpFailed
+	}
+	if e.errCh == nil {
+		return nil
+	}
+	select {
+	case err := <-e.errCh:
+		e.pumpFailed = err
+		return err
+	default:
+		return nil
+	}
 }
 
 const (
@@ -225,6 +283,9 @@ func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
 	if len(f.Data) < f.Stride*f.Height+f.Stride*(f.Height/2) {
 		return nil, errors.New("goencode: NV12 buffer too small")
 	}
+	if err := e.pumpFailureLocked(); err != nil {
+		return nil, fmt.Errorf("goencode: software encoder event pump failed: %w", err)
+	}
 
 	sample, err := mf.NewNV12Sample(f.Data, f.PTS*tick100ns/e.fps, tick100ns/e.fps)
 	if err != nil {
@@ -250,6 +311,9 @@ func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
 		select {
 		case <-e.haveOutput:
 		case <-time.After(haveOutputTTL):
+			if err := e.pumpFailureLocked(); err != nil {
+				return nil, fmt.Errorf("goencode: software encoder event pump failed: %w", err)
+			}
 			return nil, nil
 		}
 	}
@@ -302,7 +366,9 @@ func (e *softwareMFT) Encode(f Frame) ([]Packet, error) {
 // everything. Both COM references are released strictly after the pump
 // goroutine has exited: they are two AddRefs of one object, and releasing
 // under a live pump parked in IMFMediaEventGenerator::GetEvent is a
-// use-after-free.
+// use-after-free. When the pump did not exit, the references are
+// deliberately leaked and the returned error wraps ErrLeaked; a recorded
+// pump error is reported on the healthy path instead of a silent success.
 func (e *softwareMFT) Close() error {
 	e.mu.Lock()
 	if e.closed {
@@ -312,37 +378,55 @@ func (e *softwareMFT) Close() error {
 	e.closed = true
 	e.mu.Unlock()
 
-	e.t.ProcessMessage(mf.MFTMessageCommandDrain, 0)
+	if e.t != nil {
+		e.t.ProcessMessage(mf.MFTMessageCommandDrain, 0)
+	}
 	if e.async {
 		select {
 		case <-e.drained:
 		case <-time.After(drainTTL):
 		}
 	}
-	e.t.ProcessMessage(mf.MFTMessageNotifyEndStreaming, 0)
+	if e.t != nil {
+		e.t.ProcessMessage(mf.MFTMessageNotifyEndStreaming, 0)
+	}
 
 	if e.async {
 		// Sentinel-stop the pump: a synthetic MEError wakes its blocking
 		// GetEvent and the stopping flag makes it return immediately.
 		e.stopping.Store(true)
-		qhr := e.eg.QueueEvent(mf.MEError, &mf.GUIDNull, 0)
+		qhr := e.sentinelHR()
 		pumpExited := false
 		select {
 		case <-e.pumpDone:
 			pumpExited = true
 		case <-time.After(pumpJoinTTL):
 		}
-		if qhr != 0 || !pumpExited {
+		if pumpJoinMustLeak(qhr, pumpExited) {
 			// Leak-not-crash: never release under a live pump.
 			log.Printf("[goencode] Close: event pump did not exit (QueueEvent hr=0x%08x) - leaking MFT references instead of releasing under a live pump", qhr)
-			return nil
+			e.mu.Lock()
+			perr := e.pumpFailureLocked()
+			e.mu.Unlock()
+			if perr != nil {
+				return fmt.Errorf("%w (recorded pump error: %w)", ErrLeaked, perr)
+			}
+			return ErrLeaked
 		}
 	}
 
 	if e.eg != nil {
 		e.eg.Release()
 	}
-	e.t.Release()
+	if e.t != nil {
+		e.t.Release()
+	}
+	e.mu.Lock()
+	perr := e.pumpFailureLocked()
+	e.mu.Unlock()
+	if perr != nil {
+		return fmt.Errorf("goencode: software encoder event pump failed: %w", perr)
+	}
 	return nil
 }
 

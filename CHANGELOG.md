@@ -1,6 +1,50 @@
 # Changelog
 
-## v0.5.0 - 2026-12-18 (draft — working tree, unreleased)
+## v0.6.0 - 2026-12-22
+
+### Added
+
+- `ErrLeaked` sentinel (`encode.go`): `Close` on every async backend
+  (software, hardware system-memory, GPU zero-copy) now returns an error
+  wrapping `ErrLeaked` when the intentional-leak path fires — the event
+  pump did not exit after the Close sentinel, so the COM references are
+  deliberately left unreleased (releasing them under a live pump is a
+  use-after-free; the v0.3.2 leak-not-crash discipline is unchanged).
+  Distinguish with `errors.Is(err, ErrLeaked)`; when the pump recorded an
+  error before dying, the returned error wraps that too. Previously the
+  leak path returned a silent `nil` — indistinguishable from success.
+  The encoder is still closed: `Encode` fails with "closed", a double
+  `Close` stays a nil no-op.
+
+### Fixed
+
+- Close on a joined pump no longer leaks the references: the leak guard
+  moved into the shared `pumpJoinMustLeak` helper (single source of truth
+  for both backends' Close) — the only condition that makes releasing
+  unsafe is a pump that was NOT observed to exit. A failed sentinel
+  `QueueEvent` no longer forces the leak once the pump has joined: the
+  pump died on its own, and the failed sentinel is then cosmetic (the
+  broken generator that killed the pump also fails the queue call).
+- Close nil-guards the transform touches (`ProcessMessage` drain/
+  end-streaming, `Release`) on the software backend — a never-attached
+  encoder closes cleanly, mirroring the hardware precedent.
+- The GPU zero-copy path inherits both fixes through the embedded hwMFT;
+  the VP stage release stays unconditional and runs after the hardware
+  wind-down even on the leak path.
+
+### Changed
+
+- software `drainTTL` / `pumpJoinTTL` are package vars (the
+  `hwNeedInputTTL` var-seam precedent) so tests can shorten the Close
+  waits; values unchanged.
+- The software backend adopts the hardware pump-failure discipline:
+  `Encode` surfaces a recorded pump error ("software encoder event pump
+  failed") instead of a clean-looking zero-packet stream, and `Close`
+  reports it after the releases. Test seams: the `queueSentinel` Close
+  sentinel seam and new deterministic no-COM leak tests pin the contract
+  (negative control: with the leak guard disabled the new cases fail).
+
+## v0.5.0 - 2026-12-18
 
 ### Added
 

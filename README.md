@@ -1,6 +1,6 @@
 # goencode
 
-**Version:** v0.5.0 (draft — working tree, unreleased)
+**Version:** v0.5.0
 
 Raw NV12 video frames → H.264 Annex-B byte stream via Windows Media
 Foundation encoder MFTs — plus the GPU zero-copy path: resident BGRA
@@ -14,7 +14,7 @@ Part of the screen-stream family: [godesktopdup](https://github.com/shinkar94/go
 (frame processing, incl. `pkg/yuv` BGRA→NV12) → **goencode** (encoding) →
 delivery (WebRTC / WebCodecs).
 
-## Status (validated through v0.5.0 draft)
+## Status (validated through v0.5.0)
 
 - **Validated end-to-end on healthy Windows machines (amd64)**: a full
   streaming run (screen capture → resize → NV12 → goencode → WebCodecs in

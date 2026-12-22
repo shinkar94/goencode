@@ -250,6 +250,18 @@ func NewGPUEncoder(opts Options, device unsafe.Pointer) (GPUEncoder, error) {
 // is registered on this system.
 var ErrNoEncoder = errors.New("goencode: no usable H.264 encoder MFT")
 
+// ErrLeaked is returned (wrapped) by Close when the encoder took the
+// intentional-leak path: the async event pump did not exit after the
+// sentinel, so the COM references (event generator, transform, and on the
+// hardware path the device objects) are deliberately left unreleased —
+// releasing them under a live pump is a use-after-free (the v0.3.2
+// leak-not-crash discipline, unchanged). Distinguish with
+// errors.Is(err, ErrLeaked). The encoder is still closed: Encode fails
+// with "closed", a double Close stays a nil no-op, and the process is
+// safe — only the references live until process exit. When the pump
+// recorded an error before dying, the returned error wraps that too.
+var ErrLeaked = errors.New("goencode: encoder references intentionally leaked (event pump did not exit)")
+
 // ProbeResult reports which H.264 encoder MFT classes are registered.
 type ProbeResult struct {
 	Hardware bool

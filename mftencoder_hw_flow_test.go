@@ -20,12 +20,21 @@ import (
 // newFlowEncoder builds a never-attached hwMFT with the COM seams
 // replaced: input samples are dummies, submit always succeeds, the pump
 // side is driven by the tests through hwSignal, and the flow TTLs are
-// shortened so the timeout paths stay fast.
+// shortened so the timeout paths stay fast. The pump is simulated, never
+// started: pumpDone is pre-closed (Close must see the pump as joined —
+// an open pumpDone is the intentional-leak shape, tested bespoke) and a
+// DrainComplete token pre-fills the drained channel so the Close drain
+// gate answers instantly.
 func newFlowEncoder(t *testing.T) *hwMFT {
 	t.Helper()
 	oldIn, oldOut := hwNeedInputTTL, hwHaveOutputTTL
 	hwNeedInputTTL, hwHaveOutputTTL = 150*time.Millisecond, 150*time.Millisecond
-	t.Cleanup(func() { hwNeedInputTTL, hwHaveOutputTTL = oldIn, oldOut })
+	oldDrain, oldJoin := drainTTL, pumpJoinTTL
+	drainTTL, pumpJoinTTL = 150*time.Millisecond, 150*time.Millisecond
+	t.Cleanup(func() {
+		hwNeedInputTTL, hwHaveOutputTTL = oldIn, oldOut
+		drainTTL, pumpJoinTTL = oldDrain, oldJoin
+	})
 
 	e := &hwMFT{
 		backend:        "hardware",
@@ -36,6 +45,8 @@ func newFlowEncoder(t *testing.T) *hwMFT {
 		errCh:          make(chan error, 1),
 		pumpDone:       make(chan struct{}),
 	}
+	close(e.pumpDone) // the simulated pump has exited
+	e.drained <- struct{}{}
 	e.makeInputSample = func(f Frame) (*mf.Sample, error) { return new(mf.Sample), nil }
 	e.submitInput = func(s *mf.Sample) error { return nil }
 	e.releaseSample = func(s *mf.Sample) {}
@@ -169,6 +180,42 @@ func TestHWFlowPumpDeathSurfaces(t *testing.T) {
 	// Close reports the failure instead of success.
 	if err := e.Close(); !errors.Is(err, pumpErr) {
 		t.Fatalf("Close with a dead pump: err=%v, want the pump error", err)
+	}
+}
+
+// TestHWFlowCloseLeakWrapsErrLeaked pins the v0.6.0 leak contract on the
+// hardware backend: an OPEN pumpDone (the pump did not exit after the
+// sentinel) forces the intentional-leak path even when the sentinel
+// QueueEvent itself fails — releasing under a live pump is a
+// use-after-free — and Close wraps ErrLeaked so the caller can
+// distinguish a leak from a clean close (previously the leak path was a
+// silent nil). Bespoke encoder: the shared harness pre-closes pumpDone,
+// this shape needs the pump alive.
+func TestHWFlowCloseLeakWrapsErrLeaked(t *testing.T) {
+	oldDrain, oldJoin := drainTTL, pumpJoinTTL
+	drainTTL, pumpJoinTTL = 100*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { drainTTL, pumpJoinTTL = oldDrain, oldJoin })
+
+	e := &hwMFT{
+		backend:  "hardware",
+		fps:      30,
+		drained:  make(chan struct{}, 1),
+		errCh:    make(chan error, 1),
+		pumpDone: make(chan struct{}), // OPEN: the pump never exits
+	}
+	e.queueSentinel = func() uintptr { return 0x80004005 } // failing sentinel
+
+	err := e.Close()
+	if !errors.Is(err, ErrLeaked) {
+		t.Fatalf("Close with a live pump: err=%v, want the ErrLeaked wrap", err)
+	}
+	// The encoder is still closed: double Close stays a nil no-op.
+	if err := e.Close(); err != nil {
+		t.Fatalf("double Close after the leak: %v, want nil", err)
+	}
+	// Encode fails with "closed".
+	if _, err := e.Encode(frame()); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("Encode after the leak: err=%v, want a 'closed' error", err)
 	}
 }
 

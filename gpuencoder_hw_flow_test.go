@@ -280,6 +280,39 @@ func TestGPUFlowVPStageReleasedOnceAtClose(t *testing.T) {
 	}
 }
 
+// TestGPUFlowCloseLeakStillReleasesVP pins the GPU Close contract on the
+// leak path: an OPEN pumpDone + failing sentinel (via the queueSentinel
+// seam) forces the embedded hwMFT.Close onto the intentional-leak path,
+// and the returned error wraps ErrLeaked — but the VP stage release still
+// runs after the hardware wind-down: the leak holds only the MFT/device
+// references, never the VP stage. (On a zero-value stage the release's
+// only observable is the clearing in Close — the
+// TestGPUFlowVPStageReleasedOnceAtClose precedent.)
+func TestGPUFlowCloseLeakStillReleasesVP(t *testing.T) {
+	h := newGPUFlowEncoder(t)
+	// Re-open the pump: the harness pre-closes pumpDone (its pump is
+	// simulated, never started); this test needs the pump-alive shape.
+	h.e.pumpDone = make(chan struct{})
+	h.e.queueSentinel = func() uintptr { return 0xdeadbeef } // failing sentinel
+	h.e.vp = &d3d.VPStage{}
+
+	err := h.e.Close()
+	if !errors.Is(err, ErrLeaked) {
+		t.Fatalf("Close with a live pump: err=%v, want the ErrLeaked wrap", err)
+	}
+	if h.e.vp != nil {
+		t.Fatal("Close did not release the VP stage on the leak path (the VP release must stay unconditional after the hardware wind-down)")
+	}
+	// Double Close is a no-op (the embedded closed flag), still without
+	// touching the VP stage.
+	if err := h.e.Close(); err != nil {
+		t.Fatalf("double Close after the leak: %v, want nil", err)
+	}
+	if h.e.vp != nil {
+		t.Fatal("double Close resurrected the VP stage")
+	}
+}
+
 // TestHWFlowRemovedReasonHook pins the P2-1 diagnostic hook: the default
 // (nil hook) reads the owned d3d.Device — nil-guarded to 0x00000000 when
 // the encoder owns no device — and the GPU path overrides the hook to read
