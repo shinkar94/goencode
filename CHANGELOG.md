@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.6.1 - 2026-12-25 (draft - working tree, unreleased)
+## v0.6.1 - 2026-12-27
 
 ### Fixed
 
