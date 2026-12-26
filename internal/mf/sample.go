@@ -3,7 +3,6 @@
 package mf
 
 import (
-	"errors"
 	"fmt"
 	"unsafe"
 )
@@ -73,6 +72,14 @@ func (s *Sample) AddBuffer(b unsafe.Pointer) {
 	callSlot(s.p, sampleSlotAddBuffer, uintptr(b))
 }
 
+// lockSlotFn is the raw IMFMediaBuffer::Lock slot call — the driver
+// boundary. A package var so the nil-lock regression test
+// (sample_nillock_test.go) can simulate the driver behavior without COM;
+// production always calls callSlot.
+var lockSlotFn = func(b unsafe.Pointer, dst *unsafe.Pointer, maxLen *uint32) uintptr {
+	return callSlot(b, bufferSlotLock, uintptr(unsafe.Pointer(dst)), uintptr(unsafe.Pointer(maxLen)))
+}
+
 // lockBuffer locks a buffer: returns the data pointer and max length.
 //
 // 386 quirk (п. 17 journal, real-hardware + WOW64 verified): the 32-bit
@@ -82,9 +89,16 @@ func (s *Sample) AddBuffer(b unsafe.Pointer) {
 func lockBuffer(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
 	var dst unsafe.Pointer
 	var maxLen uint32
-	r := callSlot(b, bufferSlotLock, uintptr(unsafe.Pointer(&dst)), uintptr(unsafe.Pointer(&maxLen)))
+	r := lockSlotFn(b, &dst, &maxLen)
 	if r != 0 {
 		return nil, 0, HResult(r)
+	}
+	if dst == nil {
+		// v0.6.1 live QSV failure: the Lock slot can succeed (hr=0) with a
+		// NULL pData on MFT-provided OUTPUT buffers — passing (nil, 0, nil)
+		// through made the unguarded unsafe.Slice copies panic the encode
+		// loop. A null data pointer on a successful Lock is never usable.
+		return nil, 0, fmt.Errorf("mf: IMFMediaBuffer::Lock returned a null data pointer (hr=0, maxLen=%d)", maxLen)
 	}
 	return dst, maxLen, nil
 }
@@ -93,6 +107,37 @@ func lockBuffer(b unsafe.Pointer) (unsafe.Pointer, uint32, error) {
 func unlockBuffer(b unsafe.Pointer, dst unsafe.Pointer) {
 	callSlot(b, bufferSlotUnlock, uintptr(unsafe.Pointer(&dst)))
 }
+
+// setCurrentLength updates the buffer's filled-byte count.
+func setCurrentLength(b unsafe.Pointer, cb uint32) {
+	callSlot(b, bufferSlotSetCurrentLength, uintptr(cb))
+}
+
+// sampleBuffer reads buffer i of a sample (GetBufferByIndex slot call).
+func sampleBuffer(s *Sample, i uintptr) (unsafe.Pointer, error) {
+	var bufPtr unsafe.Pointer
+	r := callSlot(s.p, sampleSlotGetBufferByIndex, i, uintptr(unsafe.Pointer(&bufPtr)))
+	if r != 0 {
+		return nil, HResult(r)
+	}
+	return bufPtr, nil
+}
+
+// Test seams (package vars; production always sees the real
+// implementations). The nil-lock regression test (sample_nillock_test.go)
+// overrides them to simulate driver behavior without COM: lockSlotFn (the
+// driver boundary above), the builder/reader bookkeeping
+// (lockBufferFn / unlockBufferFn / setCurrentLengthFn), and the
+// allocation / GetBufferByIndex / deferred Release the builder/reader
+// paths touch before and after the lock.
+var (
+	lockBufferFn         = lockBuffer
+	unlockBufferFn       = unlockBuffer
+	setCurrentLengthFn   = setCurrentLength
+	createMemoryBufferFn = CreateMemoryBuffer
+	sampleBufferFn       = sampleBuffer
+	releaseFn            = Release
+)
 
 // LockBufferProbe and UnlockBufferProbe expose the raw buffer Lock/Unlock
 // to the staged 386 diagnostics (probe386_diag_test.go); not used by the
@@ -124,19 +169,19 @@ func UnlockBufferProbe(b unsafe.Pointer, dst unsafe.Pointer) {
 
 // NewNV12Sample builds a sample holding a copy of the NV12 data.
 func NewNV12Sample(data []byte, pts100ns, duration100ns int64) (*Sample, error) {
-	buf, r := CreateMemoryBuffer(uint32(len(data)))
+	buf, r := createMemoryBufferFn(uint32(len(data)))
 	if r != 0 {
 		return nil, HResult(r)
 	}
-	defer Release(buf)
+	defer releaseFn(buf)
 
-	dst, _, err := lockBuffer(buf)
+	dst, _, err := lockBufferFn(buf)
 	if err != nil {
 		return nil, err
 	}
 	copy(unsafe.Slice((*byte)(dst), len(data)), data)
-	callSlot(buf, bufferSlotSetCurrentLength, uintptr(len(data)))
-	unlockBuffer(buf, dst)
+	setCurrentLengthFn(buf, uint32(len(data)))
+	unlockBufferFn(buf, dst)
 
 	s, err := NewSample()
 	if err != nil {
@@ -165,42 +210,52 @@ func SampleBytes(s *Sample) ([]byte, error) {
 // IMFMediaBuffer::Lock yields nothing — hw-mft-lab discipline), falling
 // back to the contiguous Lock path for ordinary memory buffers.
 func SampleBytes2D(s *Sample) ([]byte, error) {
-	var bufPtr unsafe.Pointer
-	r := callSlot(s.p, sampleSlotGetBufferByIndex, 0, uintptr(unsafe.Pointer(&bufPtr)))
-	if r != 0 {
-		return nil, HResult(r)
+	bufPtr, err := sampleBufferFn(s, 0)
+	if err != nil {
+		return nil, err
 	}
-	defer Release(bufPtr)
+	defer releaseFn(bufPtr)
 
-	if data, err := bufferBytes2D(bufPtr); err == nil {
+	data, err2d := bufferBytes2D(bufPtr)
+	if err2d == nil {
 		return data, nil
 	}
-	// Contiguous fallback: ConvertToContiguousBuffer + Lock.
+	// Contiguous fallback: ConvertToContiguousBuffer + Lock. Failures wrap
+	// the 2D classification (QI-2D result, Lock2D hr/scanline/pitch) plus
+	// the contiguous error (the lockBuffer guard carries maxLen) so a
+	// recurrence leaves the full driver-behavior record, not a bare hr.
 	if r := callSlot(s.p, sampleSlotConvertContiguous); r != 0 {
-		return nil, HResult(r)
+		return nil, fmt.Errorf("mf: sample read: 2D path failed (%v); ConvertToContiguousBuffer: %w", err2d, HResult(r))
 	}
-	return sampleBytesBuffer0(s)
+	data, err = sampleBytesBuffer0(s)
+	if err != nil {
+		return nil, fmt.Errorf("mf: sample read: 2D path failed (%v); contiguous fallback: %w", err2d, err)
+	}
+	return data, nil
 }
 
 // bufferBytes2D copies a single IMFMediaBuffer via IMF2DBuffer::Lock2D;
-// err != nil when the buffer is not 2D or the 2D lock fails.
+// err != nil when the buffer is not 2D or the 2D lock fails. The error
+// carries the 2D classification (QI result, Lock2D hr/scanline/pitch) so
+// the SampleBytes2D wrappers and the encoder log leave a driver-behavior
+// record.
 func bufferBytes2D(bufPtr unsafe.Pointer) ([]byte, error) {
 	b2d, hr := QueryInterface(bufPtr, &IIDIMF2DBuffer)
 	if hr != 0 || b2d == nil {
-		return nil, HResult(hr)
+		return nil, fmt.Errorf("mf: buffer is not 2D-backed (QueryInterface(IMF2DBuffer): %w)", HResult(hr))
 	}
 	defer Release(b2d)
 	var scanline unsafe.Pointer
 	var pitch int32
 	if r := callSlot(b2d, buf2dSlotLock2D, uintptr(unsafe.Pointer(&scanline)), uintptr(unsafe.Pointer(&pitch))); r != 0 {
-		return nil, HResult(r)
+		return nil, fmt.Errorf("mf: Lock2D failed: %w", HResult(r))
 	}
 	unlock2D := func() {
 		callSlot(b2d, buf2dSlotUnlock2D, uintptr(unsafe.Pointer(&scanline)), uintptr(unsafe.Pointer(&pitch)))
 	}
 	if scanline == nil || pitch == 0 {
 		unlock2D()
-		return nil, errors.New("mf: Lock2D returned null scanline/pitch")
+		return nil, fmt.Errorf("mf: Lock2D returned null scanline/pitch (scanline=0x%x pitch=%d)", scanline, pitch)
 	}
 	// Size: the 2D contiguous length, capped by the buffer's current
 	// length (the actual filled byte count) when the buffer reports one.
@@ -222,20 +277,19 @@ func bufferBytes2D(bufPtr unsafe.Pointer) ([]byte, error) {
 
 // sampleBytesBuffer0 copies the first buffer of the sample.
 func sampleBytesBuffer0(s *Sample) ([]byte, error) {
-	var bufPtr unsafe.Pointer
-	r := callSlot(s.p, sampleSlotGetBufferByIndex, 0, uintptr(unsafe.Pointer(&bufPtr)))
-	if r != 0 {
-		return nil, HResult(r)
+	bufPtr, err := sampleBufferFn(s, 0)
+	if err != nil {
+		return nil, err
 	}
-	defer Release(bufPtr)
+	defer releaseFn(bufPtr)
 
-	dst, _, err := lockBuffer(bufPtr)
+	dst, _, err := lockBufferFn(bufPtr)
 	if err != nil {
 		return nil, err
 	}
 	var cb uint32
 	callSlot(bufPtr, bufferSlotGetCurrentLength, uintptr(unsafe.Pointer(&cb)))
 	out := append([]byte(nil), unsafe.Slice((*byte)(dst), cb)...)
-	unlockBuffer(bufPtr, dst)
+	unlockBufferFn(bufPtr, dst)
 	return out, nil
 }

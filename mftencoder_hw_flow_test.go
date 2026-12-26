@@ -345,3 +345,32 @@ func TestHWFlowSubmitErrorReleasesSample(t *testing.T) {
 		t.Fatalf("Close after an Encode error: %v", err)
 	}
 }
+
+// TestHWFlowNullLockSampleReturnsError pins the v0.6.1 contract: when the
+// input sample cannot be built because the buffer Lock yielded a null
+// data pointer (the live QSV failure shape), Encode RETURNS the error —
+// never a panic, never a swallowed nil,nil — and nothing half-built is
+// left behind. The internal/mf guard itself (the real lockBuffer turning
+// a null pointer into this error) is pinned by the lockSlotFn-seam tests
+// in internal/mf (unreachable from this package), so here the
+// makeInputSample seam carries the exact error the guard produces.
+func TestHWFlowNullLockSampleReturnsError(t *testing.T) {
+	e := newFlowEncoder(t)
+	hwSignal(e, &e.needInputCount, e.needInputTick)
+	lockErr := errors.New("mf: IMFMediaBuffer::Lock returned a null data pointer (hr=0, maxLen=0)")
+	e.makeInputSample = func(f Frame) (*mf.Sample, error) { return nil, lockErr }
+
+	got, err := e.Encode(frame())
+	if got != nil {
+		t.Fatalf("packets = %+v, want nil on the null-lock failure", got)
+	}
+	if !errors.Is(err, lockErr) {
+		t.Fatalf("Encode: err=%v, want the null-data-pointer error returned (never a panic, never nil,nil)", err)
+	}
+	if e.inFlight != nil {
+		t.Fatal("inFlight held a sample that failed to build")
+	}
+	if err := e.Close(); err != nil {
+		t.Fatalf("Close after the null-lock error: %v", err)
+	}
+}

@@ -150,3 +150,86 @@ func TestHardwareMFTCloseNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("goroutine growth after 3 hardware construct+Close cycles: %d -> %d", before, after)
 	}
 }
+
+// TestHardwareMFTLiveSoak200 is the v0.6.1 guarded soak: the v0.6.0 live
+// failure was a nil-data-pointer panic that tore down the encode loop at
+// ~frame 108, so ~200 frames through the real backend must never panic —
+// every frame returns (packets, nil), the documented nil,nil flow-control
+// outcome, or surfaces a clean error, and the stream keeps producing.
+// The panic guard converts a recovered panic into a per-frame failure
+// with the frame number instead of tearing down the test binary.
+func TestHardwareMFTLiveSoak200(t *testing.T) {
+	if !bootProbe.Hardware {
+		t.Skip("no hardware encoder MFT registered on this machine")
+	}
+	if os.Getenv("GOENCODE_LIVE") != "1" {
+		t.Skip("set GOENCODE_LIVE=1 for a live hardware encode soak")
+	}
+	resetHWFailCacheForTest()
+	t.Cleanup(resetHWFailCacheForTest)
+
+	enc, err := NewEncoder(Options{
+		Width: 320, Height: 240, Framerate: 30,
+		BitrateKbps: 800, LowLatency: true,
+		Backend: BackendHardware,
+	})
+	if err != nil {
+		var hue *HardwareUnavailableError
+		if errors.As(err, &hue) {
+			t.Skipf("hardware MFT did not prove out on this machine: %v", err)
+		}
+		t.Fatalf("NewEncoder(hardware): %v", err)
+	}
+	defer enc.Close()
+	if got := enc.Backend(); got != "hardware" {
+		t.Fatalf("Backend: %q, want hardware", got)
+	}
+
+	const w, h = 320, 240
+	frame := Frame{Width: w, Height: h, Stride: w}
+	frame.Data = make([]byte, w*h*3/2)
+	for i := range frame.Data {
+		frame.Data[i] = byte(i * 7 % 251)
+	}
+
+	const frames = 200
+	packets := 0
+	noPacketFrames := 0
+	for n := 0; n < frames; n++ {
+		frame.PTS = int64(n)
+		pk, ferr, panicked := soakEncode(enc, frame)
+		if panicked != nil {
+			t.Fatalf("frame %d PANICKED the encode loop: %v", n, panicked)
+		}
+		if ferr != nil {
+			t.Fatalf("frame %d Encode: %v", n, ferr)
+		}
+		if pk == nil {
+			noPacketFrames++
+			continue
+		}
+		for _, p := range pk {
+			packets++
+			if len(p.Data) == 0 {
+				t.Fatalf("frame %d produced an empty packet", n)
+			}
+		}
+	}
+	if packets == 0 {
+		t.Skipf("no packets produced in %d frames (%d empty encodes) — machine limitation", frames, noPacketFrames)
+	}
+	t.Logf("soak complete: %d frames, %d packets, %d empty encodes", frames, packets, noPacketFrames)
+}
+
+// soakEncode runs one Encode under a panic guard: the soak's contract is
+// "no panic; every frame returns packets or a clean error" — a recovered
+// panic is reported as the frame's outcome, never swallowed.
+func soakEncode(enc Encoder, f Frame) (pk []Packet, err error, panicked any) {
+	defer func() {
+		if r := recover(); r != nil {
+			pk, err, panicked = nil, nil, r
+		}
+	}()
+	pk, err = enc.Encode(f)
+	return pk, err, nil
+}

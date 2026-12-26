@@ -748,6 +748,10 @@ func (e *hwMFT) pullOutput(pts int64) ([]Packet, bool, error) {
 		mftSample.Release()
 	}
 	if err != nil {
+		// The error carries the buffer classification (2D QI result,
+		// Lock2D hr/scanline/pitch, contiguous Lock maxLen) — log it once
+		// so a recurrence leaves a driver-behavior record.
+		log.Printf("[goencode] hw output read failed: %v", err)
 		return nil, false, err
 	}
 	return []Packet{{

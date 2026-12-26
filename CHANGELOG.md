@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.6.1 - 2026-12-25 (draft - working tree, unreleased)
+
+### Fixed
+
+- A hardware/driver edge case no longer crashes the encode loop: in some
+  driver states (observed live on QSV under AVLowLatency at ~frame 108)
+  the encoder MFT hands back a buffer whose memory Lock succeeds but
+  points at no data — the encode loop panicked instead of reporting
+  anything. That now surfaces as a clean, descriptive error from `Encode`
+  (the caller's existing error handling applies); the error text and the
+  hardware backend's log line carry the full buffer classification
+  (2D-lock attempt result, lock length) so a recurrence leaves a
+  driver-behavior record instead of a bare panic value.
+
 ## v0.6.0 - 2026-12-22
 
 ### Added
